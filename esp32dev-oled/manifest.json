@@ -1,0 +1,15 @@
+{
+  "name": "Glucose Display",
+  "version": "1.0.0",
+  "builds": [
+    {
+      "chipFamily": "ESP32",
+      "ota": {
+        "path": "firmware.ota.bin",
+        "md5": "0c5c8782b4641cd97489ae99fa5a3356",
+        "summary": "Glucose Display 1.0.0"
+      }
+    }
+  ]
+}
+patrickshally@Patricks-MacBook-Pro-M1-Pro-347 ESP32s % 
