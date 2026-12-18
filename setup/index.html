@@ -1,1 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Glucose Display – How to set up</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f2f7;--card:#fff;--fg:#111;--mut:#6b6b70;--line:#d1d1d6;--acc:#0a7aff;--warn-bg:#fff4e5;--warn-fg:#8a4b00}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--fg:#f2f2f7;--mut:#a1a1a6;--line:#3a3a3c;--acc:#0a84ff;--warn-bg:#3a2a12;--warn-fg:#ffcc80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.5 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif;padding:16px 16px 48px}
+main{max-width:640px;margin:0 auto}
+h1{font-size:26px;line-height:1.25;margin:8px 0 4px}
+.sub{color:var(--mut);margin:0 0 20px;font-weight:600}
+.step{background:var(--card);border-radius:16px;padding:16px;margin:0 0 16px}
+.step h2{font-size:19px;margin:0 0 12px;display:flex;gap:10px;align-items:flex-start}
+.num{flex:none;width:30px;height:30px;border-radius:50%;background:var(--acc);color:#fff;font-size:16px;display:flex;align-items:center;justify-content:center;margin-top:-2px}
+.pics{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.pics a{display:block;flex:1 1 0;max-width:300px}
+.pics.wide a{max-width:420px}
+.pics img{display:block;width:100%;height:auto;border-radius:12px;border:1px solid var(--line)}
+.note{background:var(--warn-bg);color:var(--warn-fg);border-radius:12px;padding:12px 14px;font-weight:700;margin:12px 0 0}
+.hint{color:var(--mut);font-size:15px;margin:12px 0 0}
+.tap{color:var(--mut);font-size:14px;text-align:center;margin:8px 0 0}
+</style>
+</head>
+<body>
+<main>
+<h1>How to set up</h1>
+<p class="sub">Please read all instructions before doing anything!</p>
 
+<section class="step">
+<h2><span class="num">1</span><span>Open the LibreLink app and go to <b>Connected apps</b></span></h2>
+<div class="pics"><a href="step1.jpg"><img src="step1.jpg" alt="LibreLink menu with Connected apps circled" loading="lazy"></a></div>
+</section>
+
+<section class="step">
+<h2><span class="num">2</span><span>Tap <b>LibreLinkUp – Connect</b>, fill in the information with your own LibreLink email, and tap <b>ADD</b></span></h2>
+<div class="pics"><a href="step2a.jpg"><img src="step2a.jpg" alt="Connected apps screen with LibreLinkUp Connect circled" loading="lazy"></a></div>
+<div class="pics wide" style="margin-top:10px"><a href="step2b.jpg"><img src="step2b.jpg" alt="Add Connection form with first name, surname and email address" loading="lazy"></a></div>
+</section>
+
+<section class="step">
+<h2><span class="num">3</span><span>Download the <b>LibreLinkUp</b> app and log in with your LibreLink email and password</span></h2>
+<div class="pics wide"><a href="step3.jpg"><img src="step3.jpg" alt="LibreLinkUp in the App Store" loading="lazy"></a></div>
+</section>
+
+<section class="step">
+<h2><span class="num">4</span><span>It will then ask you to accept incoming glucose data</span></h2>
+<div class="pics">
+<a href="step4a.jpg"><img src="step4a.jpg" alt="LibreLinkUp asking to accept shared glucose information" loading="lazy"></a>
+<a href="step4b.jpg"><img src="step4b.jpg" alt="LibreLinkUp showing the glucose reading and graph" loading="lazy"></a>
+</div>
+<p class="note">NOTE: make sure this works (you can see the reading in LibreLinkUp) before setting up the display!</p>
+</section>
+
+<section class="step">
+<h2><span class="num">5</span><span>On your phone, go to Wi-Fi settings and connect to <b>Libre-Setup</b>. You will need to enter your Wi-Fi password and your LibreLinkUp email and password</span></h2>
+<div class="pics"><a href="step5.jpg"><img src="step5.jpg" alt="iPhone Wi-Fi settings with Libre-Setup circled" loading="lazy"></a></div>
+<p class="hint">The setup page should open by itself. If it doesn't, open your web browser and go to <b>192.168.4.1</b> (also shown on the display).</p>
+</section>
+
+<section class="step">
+<h2><span class="num">6</span><span>Hit <b>Save and connect</b>!</span></h2>
+<div class="pics"><a href="step6.jpg"><img src="step6.jpg" alt="Setup page filled in, with the Save and connect button" loading="lazy"></a></div>
+</section>
+
+<p class="tap">Tap any picture to see it bigger.</p>
+</main>
+</body>
+</html>
