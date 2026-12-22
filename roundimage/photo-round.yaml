@@ -1,0 +1,622 @@
+# ============================================================================
+# Photo display: ESP32 DevKit (esp32dev) + 1.28" round GC9A01A (240x240)
+# - Shows your photos one after another. They're stored on the display itself, so it needs no
+#   server or cloud, and it carries on if the Wi-Fi drops.
+# - Same Wi-Fi setup as the round glucose display: hotspot "Photo-Setup" (no password) ->
+#   pick the home network and type its password -> it restarts and joins. Up to 5 networks.
+# - Photos are added on a web page on the home network: http://<ip>/ or
+#   http://photo-round-xxxxxx.local/ (the display shows a QR code for it until it has a photo;
+#   a short press on BOOT brings the code back). Choose photos, drag and zoom each one inside a
+#   circle showing what the display will show, then add it. The page also reorders and removes
+#   photos, shows one straight away, and sets the time per photo, shuffle and brightness.
+# - The phone or computer does the cropping and shrinking (240x240 JPEG), so the originals
+#   never leave it. Room for 32 photos.
+# - The page has no password: anyone on the home network can change the photos. It can't be
+#   used over the setup hotspot, which only offers the Wi-Fi settings.
+# - Wi-Fi lost: photos carry on, and the setup hotspot comes up after 90 s. If it hasn't joined
+#   Wi-Fi since power-up, the setup screen shows for 5 min, then the photos (if there are any).
+# - BOOT button: short press shows the web page's QR code for 30 s (or the setup screen if
+#   there's no Wi-Fi); press again to go back. Hold 5 s = wipe the photos and settings and go
+#   back to setup.
+# - Updates itself: checks update_url after joining Wi-Fi and every 6 h, and installs any
+#   firmware whose version is HIGHER than fw_version below (publish with publish.sh).
+#   Photos and settings are kept.
+# - The first flash must be over USB: it sets aside the part of the memory the photos go in,
+#   which an update over Wi-Fi can't do.
+# - Keep photo_setup.h and photo_store.h next to this file. No secrets.yaml needed.
+# - Needs ESPHome 2026.11 or newer.
+# Wiring (by silkscreen label, NOT position) - same as glucose-round.yaml:
+#   VCC-3V3, GND-GND, SCL-GPIO18, SDA-GPIO23, DC-GPIO27, CS-GPIO22, RST-GPIO26
+#   Don't use GPIO5 for CS (strapping pin; this module pulls CS low on board).
+#   Optional extra button (does the same as BOOT): GPIO32 to one leg, GND to the other.
+#   On a 4-leg tactile switch use two diagonally opposite legs.
+# Display: if colours look like a photo negative, flip invert_colors. If red and blue are
+#   swapped, add  color_order: rgb.
+# ============================================================================
+
+substitutions:
+  name: photo-round
+  friendly_name: Photo Round
+  # Open setup hotspot the phone joins (no password)
+  setup_ssid: "Photo-Setup"
+  # Instructions page shown as a QR code on the setup screen
+  help_url: "https://shallypat.github.io/photo-display/setup/"
+  # How long each photo shows until it's changed on the web page
+  default_seconds: "15"
+  # ---- Remote updates ----
+  # Bump fw_version every time you publish. publish.sh copies it into manifest.json.
+  fw_version: "1.0.0"
+  chip_family: "ESP32"
+  # Devices you've given out only ever look at the URL they were built with, so never
+  # move or rename the folder once it's in use.
+  update_url: "https://shallypat.github.io/photo-display/esp32dev-round/manifest.json"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # Adds the last part of the board's MAC address to the name (e.g. photo-round-a1b2c3),
+  # so several displays can be on the same network
+  name_add_mac_suffix: true
+  # The version the self-updater compares against the manifest
+  project:
+    name: "photo.display"
+    version: "${fw_version}"
+  # Both must sit in the same folder as this YAML
+  includes:
+    - photo_store.h
+    - photo_setup.h
+    - <esp_wifi.h>
+  on_boot:
+    # Before Wi-Fi starts, so the setup page is checked ahead of the captive portal
+    - priority: 300
+      then:
+        - lambda: |-
+            photos::begin(${default_seconds});
+            // Saved Wi-Fi networks (up to 5) -> ESPHome's list, before Wi-Fi starts
+            photo_setup::load_networks_into_wifi();
+            // Keep every network a scan finds, so the page can list them
+            id(wifi_comp).set_keep_scan_results(true);
+            photo_setup::register_handler("${fw_version}");
+            // Tell the update check when a manifest check has finished
+            id(fw_update).add_on_state_callback([]() { id(fw_done) = true; });
+
+esp32:
+  board: esp32dev
+  # Photos are unpacked by the processor, so run it at full speed
+  cpu_frequency: 240MHZ
+  # 1 MB of the 4 MB flash is set aside for photos (32 slots of 32 KB)
+  partitions:
+    - name: photos
+      type: 0x40
+      subtype: 0x00
+      size: 0x100000
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Default is 10, and the web server alone can take all of them while a
+      # phone has the page open, leaving none for GitHub
+      CONFIG_LWIP_MAX_SOCKETS: "16"
+
+logger:
+  level: DEBUG
+
+# Updates come only from your GitHub Pages manifest (or USB). No local network
+# OTA: the firmware is public on GitHub, so a password baked into it wouldn't be secret.
+ota:
+  - platform: http_request
+    # The download blocks the main loop, so the screen is redrawn from here
+    on_begin:
+      - lambda: |-
+          id(fw_phase) = 4;
+          id(fw_progress) = 0;
+          id(view) = 1;
+          id(screen).update();
+    on_progress:
+      - lambda: |-
+          id(fw_progress) = x;
+          id(screen).update();
+    on_error:
+      - lambda: |-
+          ESP_LOGW("update", "Firmware install failed (free heap %u, largest block %u)",
+                   (unsigned) esp_get_free_heap_size(),
+                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+          id(fw_phase) = 6;
+          id(fw_note) = "Install failed - it tries again in 10 minutes";
+      - delay: 5s
+      - lambda: "id(fw_phase) = 0;"
+      # Try again in 10 minutes rather than waiting for the 6-hour check
+      - delay: 10min
+      - script.execute: fw_check
+
+update:
+  - platform: http_request
+    id: fw_update
+    name: "Firmware"
+    internal: true
+    source: "${update_url}"
+    update_interval: never
+
+http_request:
+  # Long enough to ride out a Wi-Fi hiccup mid-download
+  timeout: 30s
+  buffer_size_rx: 4096
+  buffer_size_tx: 4096
+
+# Credentials come from the setup page, never from here
+wifi:
+  id: wifi_comp
+  # Placeholders, not real networks: ESPHome makes room for as many networks as are listed
+  # here, and they're swapped for the ones saved on the setup page before Wi-Fi starts
+  networks:
+    - ssid: "slot 1"
+    - ssid: "slot 2"
+    - ssid: "slot 3"
+    - ssid: "slot 4"
+    - ssid: "slot 5"
+  # ESPHome's default light power saving can stall long downloads (firmware updates)
+  power_save_mode: none
+  # Reconnect straight to the saved router instead of scanning first
+  fast_connect: true
+  # Below the chip's maximum (20.5 dB): smaller current spikes when it transmits
+  output_power: 17dB
+  # No background scans for a better access point (one router: nothing to roam to)
+  post_connect_roaming: false
+  # ESPHome's own restart when offline is off: the page has a "Restart if Wi-Fi is lost
+  # for 20 minutes" option instead (off by default)
+  reboot_timeout: 0s
+  ap:
+    ssid: "${setup_ssid}"
+  on_connect:
+    # Keep the page reachable on the home network
+    - lambda: |-
+        photo_setup::start_lan_server();
+        id(wifi_joined) = true;
+        id(wifi_lost_ms) = 0;
+    # One update check per boot
+    - if:
+        condition:
+          lambda: "return !id(fw_checked_since_boot);"
+        then:
+          - lambda: "id(fw_checked_since_boot) = true;"
+          - delay: 10s
+          - script.execute: fw_check
+  on_disconnect:
+    - lambda: "id(wifi_lost_ms) = millis() | 1;"
+
+# Provides the hotspot DNS (so phones open the page automatically) and the
+# Wi-Fi scan list; the page itself comes from photo_setup.h
+captive_portal:
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+
+qr_code:
+  # Web page address (filled in once the display has an IP)
+  - id: ip_qr
+    value: "http://192.168.4.1/"
+  # Setup screen: link to the instructions page
+  - id: help_qr
+    value: "${help_url}"
+
+font:
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 400
+    id: f_tiny
+    size: 19
+    bpp: 4
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 400
+    id: f_small
+    size: 26
+    bpp: 4
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 600
+    id: f_big
+    size: 30
+    bpp: 4
+    glyphs: "0123456789%"
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: ip_addr
+      name: "IP address"
+      internal: true
+      on_value:
+        - lambda: |-
+            if (x.empty() || x == "0.0.0.0") return;
+            id(ip_qr).set_value("http://" + x + "/");
+            ESP_LOGI("setup", "Photo page: http://%s/  (or http://%s.local/)", x.c_str(), App.get_name().c_str());
+    ssid:
+      id: wifi_ssid
+      name: "Wi-Fi network"
+      internal: true
+
+globals:
+  # What's on screen: 0 photo, 1 software update, 2 setup, 3 page QR code, 4 no photos yet,
+  # 5 connecting, 6 resetting
+  - id: view
+    type: int
+    initial_value: "5"
+  # Joined Wi-Fi at least once since power-up
+  - id: wifi_joined
+    type: bool
+    initial_value: "false"
+  # When Wi-Fi was lost (millis, 0 = connected, or not connected since power-up)
+  - id: wifi_lost_ms
+    type: uint32_t
+    initial_value: "0"
+  # Page option: restart if Wi-Fi is lost for 20 min (off by default); kept across reboots
+  - id: auto_reboot
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  # QR code shown until this time (millis), after a short BOOT press (0 = not shown)
+  - id: info_until
+    type: uint32_t
+    initial_value: "0"
+  - id: resetting
+    type: bool
+    initial_value: "false"
+  # Last update-check result, for the page
+  - id: fw_note
+    type: std::string
+    initial_value: '""'
+  # Update screen: 0 none, 3 available, 4 installing, 6 install failed
+  - id: fw_phase
+    type: int
+    initial_value: "0"
+  - id: fw_progress
+    type: float
+    initial_value: "0"
+  - id: fw_done
+    type: bool
+    initial_value: "false"
+  - id: fw_latest
+    type: std::string
+    initial_value: '""'
+  - id: fw_checked_since_boot
+    type: bool
+    initial_value: "false"
+
+button:
+  - platform: factory_reset
+    id: reset_all
+    name: "Factory reset"
+    internal: true
+
+script:
+  # ---- Restart after a new Wi-Fi network is saved (gives the page time to get its reply) ----
+  - id: reboot_soon
+    mode: single
+    then:
+      - delay: 2s
+      - lambda: |-
+          esphome::global_preferences->sync();
+          App.safe_reboot();
+
+  # ---- BOOT (or the extra button) held for 5 s: wipe photos + settings, back to setup ----
+  - id: wipe
+    mode: single
+    then:
+      - lambda: |-
+          id(resetting) = true;
+          id(view) = 6;
+          id(screen).update();
+      - delay: 100ms
+      - lambda: "photos::erase_all();"
+      - button.press: reset_all
+
+  # ---- Short press: QR code for 30 s, or back to the photos if it's already up ----
+  - id: short_press
+    mode: single
+    then:
+      - lambda: |-
+          const bool up = id(info_until) != 0 && (int32_t) (id(info_until) - millis()) > 0;
+          id(info_until) = up ? 0 : ((millis() + 30000) | 1);
+
+  # ---- Firmware update check, installed straight away if there's a newer one ----
+  - id: fw_check
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: "return id(wifi_comp).is_connected();"
+          then:
+            - lambda: "id(fw_done) = false;"
+            - component.update: fw_update
+            - wait_until:
+                condition:
+                  lambda: "return id(fw_done);"
+                timeout: 25s
+            - lambda: |-
+                id(fw_phase) = 0;
+                if (!id(fw_done)) {
+                  ESP_LOGW("update", "Update check failed");
+                  id(fw_note) = "Couldn't check - try again later";
+                  return;
+                }
+                if (id(fw_update).state == update::UPDATE_STATE_AVAILABLE) {
+                  id(fw_latest) = id(fw_update).update_info.latest_version;
+                  // Only install a HIGHER version (major.minor.patch), never downgrade
+                  auto newer = [](const std::string &a, const char *b) {
+                    int a1 = 0, a2 = 0, a3 = 0, b1 = 0, b2 = 0, b3 = 0;
+                    sscanf(a.c_str(), "%d.%d.%d", &a1, &a2, &a3);
+                    sscanf(b, "%d.%d.%d", &b1, &b2, &b3);
+                    if (a1 != b1) return a1 > b1;
+                    if (a2 != b2) return a2 > b2;
+                    return a3 > b3;
+                  };
+                  if (newer(id(fw_latest), "${fw_version}")) {
+                    ESP_LOGI("update", "Update %s available (running ${fw_version})", id(fw_latest).c_str());
+                    id(fw_phase) = 3;
+                    id(fw_note) = "Installing version " + id(fw_latest) + " - the display restarts when it's done";
+                    return;
+                  }
+                  ESP_LOGW("update", "Ignoring %s from manifest: not newer than ${fw_version}", id(fw_latest).c_str());
+                }
+                ESP_LOGI("update", "Up to date (${fw_version})");
+                id(fw_note) = "Up to date";
+            - if:
+                condition:
+                  lambda: "return id(fw_phase) == 3;"
+                then:
+                  # Show "Update available" briefly, then install
+                  - delay: 4s
+                  - lambda: |-
+                      ESP_LOGI("update", "Starting install (free heap %u, largest block %u)",
+                               (unsigned) esp_get_free_heap_size(),
+                               (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                  - update.perform: fw_update
+
+interval:
+  # ---- Decide what's on screen ----
+  - interval: 200ms
+    then:
+      - lambda: |-
+          const bool online = id(wifi_comp).is_connected();
+          const bool ap = id(wifi_comp).is_ap_active() && !online;
+          const bool have = photos::count() > 0;
+          // Setup screen: until there's a photo to show, or for 5 min if Wi-Fi hasn't been
+          // joined since power-up
+          static uint32_t setup_from = 0;
+          if (!ap) setup_from = 0;
+          else if (setup_from == 0) setup_from = millis() | 1;
+          const bool setup = ap && (!have || (!id(wifi_joined) && millis() - setup_from < 5UL * 60UL * 1000UL));
+          bool info = false;
+          if (id(info_until) != 0) {
+            info = (int32_t) (id(info_until) - millis()) > 0;
+            if (!info) id(info_until) = 0;
+          }
+          int v;
+          if (id(resetting)) v = 6;
+          else if (id(fw_phase) != 0) v = 1;
+          else if (setup || (info && ap)) v = 2;
+          else if (info) v = 3;
+          else if (have) v = 0;
+          else v = online ? 4 : 5;
+
+          const bool switched = v != id(view);
+          id(view) = v;
+          const bool next = photos::step();
+          static bool first = true;
+          static uint32_t drawn = 0;
+          if (v == 0) {
+            const bool bright = photos::take_changed();
+            if (first || switched || next || bright) photos::draw(id(screen), photos::current());
+          } else if (first || switched || millis() - drawn > 2000) {
+            id(screen).update();
+            drawn = millis();
+          }
+          first = false;
+
+  # ---- Pick up anything changed on the page ----
+  - interval: 500ms
+    then:
+      - lambda: |-
+          photo_setup::handle_forget();
+          photo_setup::service_scan();
+          photos::save_if_needed();
+          std::string ssid, psk;
+          if (photo_setup::take_network(ssid, psk)) {
+            // Add it to the saved networks, then restart so Wi-Fi starts with the full list.
+            // If none can be joined, the setup hotspot comes back after 90 s
+            photo_setup::remember_network(ssid, psk);
+            id(reboot_soon).execute();
+          }
+          bool ar = false;
+          if (photo_setup::take_auto_reboot(ar)) {
+            id(auto_reboot) = ar;
+            ESP_LOGI("setup", "Restart if Wi-Fi is lost for 20 min: %s", ar ? "on" : "off");
+          }
+          if (photo_setup::take_fw_check() && !id(fw_check).is_running() && id(fw_phase) == 0) {
+            ESP_LOGI("update", "Update check asked for on the page");
+            id(fw_note) = "Checking...";
+            id(fw_check).execute();
+          }
+          photo_setup::publish(id(wifi_ssid).state, id(auto_reboot), id(fw_note),
+                               id(fw_check).is_running() || id(fw_phase) != 0);
+
+  # ---- Page option: restart after 20 min without Wi-Fi, then every 20 min while it's still
+  #      missing. Not before setup, or while a phone is on the setup hotspot. ----
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (!id(auto_reboot) || id(wifi_comp).is_connected()) return;
+          if (millis() - id(wifi_lost_ms) < 20UL * 60UL * 1000UL) return;
+          if (photo_setup::nets().count == 0) return;
+          wifi_sta_list_t sta{};
+          if (esp_wifi_ap_get_sta_list(&sta) == ESP_OK && sta.num > 0) return;
+          ESP_LOGW("wifi", "No Wi-Fi for 20 min: restarting (page option)");
+          esphome::global_preferences->sync();
+          App.safe_reboot();
+
+  - interval: 60s
+    then:
+      - lambda: |-
+          ESP_LOGD("mem", "Free heap %u, largest block %u",
+                   (unsigned) esp_get_free_heap_size(),
+                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+
+  - interval: 6h
+    startup_delay: 6h
+    then:
+      - script.execute: fw_check
+
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    name: "Boot button"
+    internal: true
+    pin:
+      number: GPIO0
+      inverted: true
+      ignore_strapping_warning: true
+      mode:
+        input: true
+        pullup: true
+    on_press:
+      - delay: 5s
+      - if:
+          condition:
+            binary_sensor.is_on: boot_button
+          then:
+            - script.execute: wipe
+    on_click:
+      min_length: 50ms
+      max_length: 1s
+      then:
+        - script.execute: short_press
+
+  # Optional extra button between GPIO32 and GND, for when BOOT can't be reached in a case
+  # (internal pull-up, no resistor needed). Does exactly what BOOT does.
+  - platform: gpio
+    id: ext_button
+    name: "Extra button"
+    internal: true
+    pin:
+      number: GPIO32
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on_off: 20ms   # ignore contact bounce
+    on_press:
+      - delay: 5s
+      - if:
+          condition:
+            binary_sensor.is_on: ext_button
+          then:
+            - script.execute: wipe
+    on_click:
+      min_length: 50ms
+      max_length: 1s
+      then:
+        - script.execute: short_press
+
+# Photos are drawn straight to the screen by photos::draw (see the 200 ms interval above).
+# This lambda only draws the other screens. It runs 4 times per frame (buffer_size 25%), so it
+# must never change any state.
+display:
+  - platform: mipi_spi
+    id: screen
+    model: GC9A01A
+    cs_pin: GPIO22
+    dc_pin: GPIO27
+    reset_pin: GPIO26
+    invert_colors: true
+    data_rate: 10MHz
+    buffer_size: 25%
+    update_interval: never
+    lambda: |-
+      const Color BG(0, 0, 0), WHITE(255, 255, 255), MUTED(150, 150, 158), DIM(95, 95, 102), BAND(48, 48, 56);
+      const Color ACCENT(110, 160, 255), BAD(235, 60, 60);
+      const int CX = 120, CY = 120;
+      it.fill(BG);
+
+      auto ring = [&](Color c) {
+        for (int r = 109; r <= 117; r++) it.circle(CX, CY, r, c);
+      };
+      // QR code on a white card with rounded corners; returns the y just below it
+      auto qr = [&](qr_code::QrCode *code, int y) -> int {
+        const int mods = code->get_size();
+        const int scale = mods > 0 && mods <= 29 ? 3 : 2;
+        const int card = (mods + 4) * scale;  // 2-module white border each side
+        const int x = CX - card / 2, r = 6;
+        it.filled_rectangle(x + r, y, card - 2 * r, card, WHITE);
+        it.filled_rectangle(x, y + r, card, card - 2 * r, WHITE);
+        for (int cx : {x + r, x + card - r - 1})
+          for (int cy : {y + r, y + card - r - 1}) it.filled_circle(cx, cy, r, WHITE);
+        it.qr_code(x + 2 * scale, y + 2 * scale, code, BG, scale);
+        return y + card;
+      };
+
+      switch (id(view)) {
+        case 1: {  // software update
+          const int fw = id(fw_phase);
+          ring(BAND);
+          it.print(CX, 70, id(f_tiny), MUTED, TextAlign::CENTER, "Software update");
+          if (fw == 4) {
+            // Progress fills the ring clockwise from the top
+            const float p = std::max(0.0f, std::min(100.0f, id(fw_progress))) / 100.0f;
+            for (int s = 0; s < (int) (p * 360); s++) {
+              const float a = -1.5707963f + s * 0.0174533f;
+              it.filled_circle(CX + lroundf(cosf(a) * 113), CY + lroundf(sinf(a) * 113), 4, ACCENT);
+            }
+            it.printf(CX, 114, id(f_big), WHITE, TextAlign::CENTER, "%.0f%%", id(fw_progress));
+            it.printf(CX, 150, id(f_tiny), MUTED, TextAlign::CENTER, "Installing %s", id(fw_latest).c_str());
+            it.print(CX, 174, id(f_tiny), WHITE, TextAlign::CENTER, "Don't unplug");
+          } else if (fw == 6) {
+            it.print(CX, 114, id(f_small), BAD, TextAlign::CENTER, "Update failed");
+            it.print(CX, 146, id(f_tiny), MUTED, TextAlign::CENTER, "Still on v${fw_version}");
+          } else {
+            it.printf(CX, 114, id(f_small), WHITE, TextAlign::CENTER, "Version %s", id(fw_latest).c_str());
+            it.print(CX, 146, id(f_tiny), MUTED, TextAlign::CENTER, "available");
+          }
+          break;
+        }
+        case 2: {  // setup hotspot
+          ring(DIM);
+          it.print(CX, 27, id(f_small), WHITE, TextAlign::CENTER, "Set up");
+          // Instructions QR (scan it before joining: the hotspot has no internet)
+          const int y = qr(id(help_qr), 44);
+          it.print(CX, y + 15, id(f_tiny), MUTED, TextAlign::CENTER, "Scan for instructions");
+          it.print(CX, y + 38, id(f_tiny), WHITE, TextAlign::CENTER, "then join Wi-Fi:");
+          it.print(CX, y + 62, id(f_small), ACCENT, TextAlign::CENTER, "${setup_ssid}");
+          break;
+        }
+        case 3:    // page QR code (short press on BOOT)
+        case 4: {  // no photos yet
+          ring(DIM);
+          it.print(CX, 32, id(f_tiny), id(view) == 4 ? WHITE : MUTED, TextAlign::CENTER,
+                   id(view) == 4 ? "Add photos" : "Photo page");
+          const std::string ip = id(ip_addr).state;
+          if (id(wifi_comp).is_connected() && !ip.empty() && ip != "0.0.0.0") {
+            const int y = qr(id(ip_qr), 48);
+            it.printf(CX, y + 18, id(f_tiny), ACCENT, TextAlign::CENTER, "http://%s", ip.c_str());
+            if (id(view) == 4) it.print(CX, y + 42, id(f_tiny), MUTED, TextAlign::CENTER, "Scan the code");
+            else it.print(CX, y + 42, id(f_tiny), DIM, TextAlign::CENTER, "v${fw_version}");
+          } else {
+            it.print(CX, 120, id(f_small), MUTED, TextAlign::CENTER, "Not on Wi-Fi");
+            it.print(CX, 152, id(f_tiny), DIM, TextAlign::CENTER, "v${fw_version}");
+          }
+          break;
+        }
+        case 6:
+          ring(DIM);
+          it.print(CX, 120, id(f_small), WHITE, TextAlign::CENTER, "Resetting...");
+          break;
+        default:
+          ring(DIM);
+          it.print(CX, 106, id(f_small), WHITE, TextAlign::CENTER, "Connecting");
+          it.print(CX, 134, id(f_small), WHITE, TextAlign::CENTER, "to Wi-Fi...");
+          break;
+      }
