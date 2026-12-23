@@ -1,0 +1,2565 @@
+# ============================================================================
+# LibreLinkUp / Nightscout / Bluetooth (Zukka) -> DIYmalls 1.28" round ESP32-C3 display in
+# a case (ESP32-2424S012C, GC9A01A 240x240, backlight on GPIO3)
+# - Based on glucose-round.yaml v1.2.6 (esp32dev + separate round screen): same first
+#   screen, phone setup, settings page, reading sources, Home Assistant and self-update.
+# - Touch (1.0.1): swipe up / down between three screens (dots on the right show which):
+#     1 graph     the round display's usual screen
+#     2 number    the reading filling the screen, on its range colour like the 4" display's
+#                 (green 4-10, yellow 10-14, red below 4 or above 14, grey at 10+ min old),
+#                 with the trend arrow, 5-min change in a bubble, time and age
+#     3 settings  Source (opens a list), Graph (tap: smooth line / dots), Rotation
+#                 (tap: vertical / horizontal, a quarter turn clockwise) and brightness
+#                 (tap the left half for dimmer, the right half for brighter). Goes back to
+#                 the readings after a minute untouched.
+#   The reading screen shown is remembered across restarts. A touch turns the screen back on
+#   if Home Assistant turned it off, and closes the settings-page QR code. If up and down
+#   (or left and right) come out the wrong way round, change touch_mirror_y / _x below.
+# - Zukka + Nightscout (source "auto", this display only so far): readings come over Bluetooth
+#   from Zukka. Nightscout fills in readings that are missing (gaps over 11 min in the last
+#   graph length, 6 h at least): first at power-up, before Bluetooth starts, then once a
+#   minute if any are found. If the phone has been gone for 2 min, or has sent nothing for
+#   6.5 min, the newest reading is fetched from Nightscout every minute until Bluetooth is
+#   back. A gap Nightscout has nothing for is tried again after 30 min, 2 h, 4.5 h...
+#   If memory is short, Bluetooth is paused for the few seconds of a request.
+#   Without Wi-Fi at power-up, Bluetooth starts after 25 s.
+# - Nightscout -> Bluetooth (either kind) keeps the readings on the graph.
+# - What's different, because of the board:
+#     * Pins and chip (ESP32-C3). Nothing to wire: the screen is part of the board.
+#     * No DHT22 and no extra button (their pins, GPIO4 and GPIO32, aren't free here).
+#     * BOOT does the same as on the other round display.
+#     * Its own update folder (esp32c3-round): firmware for the other board can't run on it.
+# - Keep libre_setup.h, glucose_history.h, m5_link.h and round_extra.h from THIS folder next to this file.
+# - Phone setup: hotspot "Libre-Setup" (no password) -> one page: Wi-Fi network + password,
+#   then readings from LibreLinkUp (email + password), Nightscout (address + token) or
+#   Bluetooth from the Zukka app, "Save and connect".
+# - Setup screen shows a QR code for the instructions page (help_url).
+# - Wi-Fi: transmit power 17 dB (not the chip's maximum) and no roaming scans, for a steadier
+#   connection. Each Wi-Fi drop is recorded (time, the reason the chip gives, memory free),
+#   kept across restarts, logged when Wi-Fi comes back, and sent to Home Assistant as
+#   "Wi-Fi drops" along with "Wi-Fi signal" (dBm).
+# - If Wi-Fi is lost, the setup hotspot still comes up after 90 s, but the reading stays on
+#   screen (with a red Wi-Fi symbol beside the time) for 20 min before the setup screen
+#   shows.
+# - Settings page "Device" section (home network only): "Restart if Wi-Fi is lost for
+#   20 minutes" (off by default; then it tries again every 20 min while Wi-Fi is still
+#   missing, but never while a phone is on the setup hotspot), and "Check for updates",
+#   which checks now and installs a newer version straight away. With the option
+#   off, the display never restarts for lost Wi-Fi: every 15 min without it, only the Wi-Fi
+#   is switched off and on (not while a phone is on the setup hotspot), so Bluetooth
+#   readings carry on. The hotspot comes back 90 s later.
+# - Screen off (Home Assistant) is black in the light theme too.
+# - The same page stays available on the home network (http://<ip>/ or
+#   http://glucose-round-c3-xxxxxx.local/) to change Wi-Fi / login / reading source later.
+#   Up to 5 Wi-Fi networks. Its "Display" section (home network only) sets the graph
+#   length (3 / 6 / 12 / 24 h, default 6), the theme (dark / light) and the brightness
+#   (10-100 %); these apply straight away and are kept across restarts. Brightness
+#   and Screen off work the real backlight (the other round display can't).
+# - Bluetooth (Zukka): the display shows up in the Zukka iPhone app as "M5Stack-xxxxxx"
+#   (same Bluetooth messages as the M5_NightscoutMon firmware). In Zukka: add a Bluetooth
+#   device -> M5Stack, with the display nearby. Zukka sends no history, so the graph fills
+#   in as readings arrive; they're saved to flash every 5 min (last 24 h). Wi-Fi is still used for the
+#   clock, updates, Home Assistant and the settings page, and readings keep coming over
+#   Bluetooth if the Wi-Fi drops. "No phone" replaces the age once the phone has been out
+#   of range for 2 min. Bluetooth is only set up at start-up: switching to
+#   or from Bluetooth on the settings page restarts the display, and in LibreLinkUp /
+#   Nightscout mode Bluetooth's memory is handed back so those work as before.
+#   Bluetooth pauses for the few seconds of each update check, for memory.
+# - Home Assistant: each display makes its own encryption key on
+#   first start; the key is shown in the "Home Assistant (advanced)" section of the
+#   settings page. HA gets "Screen brightness" (Full or Off). The name gets the board's MAC
+#   ending added (e.g. glucose-round-c3-a1b2c3) so several displays can share a network.
+# - BOOT button: short press shows the settings-page QR code and IP for 30 s (or turns
+#   the screen back on if it's off). Hold 5 s = wipe everything and go back to setup.
+# - Updates itself: checks update_url after the first reading on every boot and every
+#   6 h, shows progress round the edge of the screen, and installs any firmware whose
+#   version is HIGHER than fw_version below (publish with publish.sh). Until something is
+#   published in that folder, the check just fails quietly.
+# - Graph screen: status ring, time, reading + arrow, 5-min change + age, graph.
+#   Graph: last 6 h unless changed on the settings page. LibreLinkUp sends about 12 h of
+#   history, so a 24 h graph fills in the rest over time (readings are kept for 24 h).
+# - If the account follows more than one person, the first one is shown.
+# - No secrets.yaml needed. Nothing personal is in the firmware.
+# - Needs ESPHome 2026.11 or newer.
+# Board pins (all on the board): LCD clock GPIO6, data GPIO7, CS GPIO10, DC GPIO2, backlight
+#   GPIO3 (LCD reset is tied to the chip's own reset). Touch: SDA GPIO4, SCL GPIO5,
+#   INT GPIO0, RST GPIO1. BOOT button: GPIO9.
+# Display: ESPHome's own preset for this board (sets CS, DC and invert_colors), drawn in
+#   4 quarter-screen passes (buffer_size 25%). If colours look like a photo negative, add
+#   invert_colors: false. If red and blue are swapped, add  color_order: rgb.
+# ============================================================================
+
+substitutions:
+  name: glucose-round-c3
+  friendly_name: Glucose Round C3
+  # Open setup hotspot the phone joins (no password)
+  setup_ssid: "Libre-Setup"
+  # Instructions page shown as a QR code on the setup screen (same page as the 4" build)
+  help_url: "https://shallypat.github.io/glucose-display/setup/"
+  # ---- Remote updates ----
+  # Bump fw_version every time you publish. publish.sh copies it into manifest.json.
+  fw_version: "1.0.3"
+  # Chip of THIS hardware
+  chip_family: "ESP32-C3"
+  # One folder per hardware model. Devices you've given out only ever look at the
+  # URL they were built with, so never move or rename a folder once it's in use.
+  update_url: "https://shallypat.github.io/glucose-display/esp32c3-round/manifest.json"
+  # Starting server; the device follows the region redirect by itself
+  llu_start_url: "https://api.libreview.io"
+  # App version reported to Abbott (4.16.0+ required since Oct 2025)
+  llu_version: "4.16.0"
+  # Bluetooth name (the MAC ending is added). Zukka only finds names containing "M5Stack".
+  ble_name: "M5Stack"
+  # Touch panel direction, if swipes or taps come out the wrong way round ("true" / "false")
+  touch_swap_xy: "false"
+  touch_mirror_x: "false"
+  touch_mirror_y: "false"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  # Adds the last part of the board's MAC address to the name (e.g. glucose-round-c3-a1b2c3),
+  # so several round displays can be on the same network and in Home Assistant at once
+  name_add_mac_suffix: true
+  # The version the self-updater compares against the manifest
+  project:
+    name: "glucose.display"
+    version: "${fw_version}"
+  # Phone setup page + reading history + Bluetooth link (must sit in the same folder as this YAML)
+  includes:
+    - libre_setup.h
+    - glucose_history.h
+    - m5_link.h
+    - round_extra.h
+    - <esp_wifi.h>
+  on_boot:
+    # Before Wi-Fi starts, so the setup page is checked ahead of the captive portal
+    - priority: 300
+      then:
+        - lambda: |-
+            // Saved Wi-Fi networks (up to 5) -> ESPHome's list, before Wi-Fi starts
+            libre_setup::load_networks_into_wifi();
+            // Keep every network a scan finds, so the settings page can list them
+            id(wifi_comp).set_keep_scan_results(true);
+            libre_setup::register_handler();
+            // The setup page offers Bluetooth (Zukka) as a reading source, and the
+            // Display section (graph length, theme)
+            libre_setup::set_bluetooth_supported(true);
+            libre_setup::set_display_options(true);
+            // ...and the Device section (restart if Wi-Fi is lost, check for updates)
+            libre_setup::set_device_options(true, "${fw_version}");
+            // Tell the update check when a manifest check has finished
+            id(fw_update).add_on_state_callback([]() { id(fw_done) = true; });
+    # After everything is set up: Bluetooth on (Bluetooth mode) or its memory handed back,
+    # then this display's own Home Assistant key (made once, kept in flash; shown in the
+    # HA section of the settings page)
+    - priority: -100
+      then:
+        - lambda: |-
+            // Bluetooth readings saved to flash: the last 24 h (up to 1500), for the 24 h graph
+            gstore::configure(1500, 24 * 3600 + 900);
+            if (rx::is_bt(id(data_source).state)) {
+              // Readings saved before the restart, then wait for the phone
+              gstore::load();
+              ESP_LOGI("m5", "Readings from Bluetooth: %u saved readings loaded", (unsigned) ghist::size());
+              // Zukka + Nightscout: missing readings from Nightscout first, then Bluetooth
+              if (id(data_source).state == "auto" && !id(ns_url).state.empty()) id(auto_start).execute();
+              else id(ble_comp).enable();
+            } else {
+              m5link::release_bt_memory();
+            }
+        # Record why Wi-Fi drops: the chip reports a reason code with each disconnect.
+        # Only the first one after being connected counts (not each failed retry).
+        - lambda: |-
+            esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
+              [](void *, esp_event_base_t, int32_t, void *data) {
+                if (!id(wdrop_armed) || data == nullptr) return;
+                id(wdrop_armed) = false;
+                id(wdrop_reason) = ((wifi_event_sta_disconnected_t *) data)->reason;
+                id(wdrop_time) = (int64_t) ::time(nullptr);
+                id(wdrop_heap) = (uint32_t) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+                id(wdrop_count) += 1;
+                id(wdrop_lost_ms) = millis();
+              }, nullptr);
+        - lambda: |-
+            auto *api = esphome::api::global_api_server;
+            if (api == nullptr) return;
+            if (!api->get_noise_ctx().has_psk()) {
+              esphome::noise::psk_t k;
+              do {
+                esp_fill_random(k.data(), k.size());
+              } while (esphome::noise::NoiseContext::is_all_zeros(k));
+              api->save_noise_psk(k, true);
+              ESP_LOGI("ha", "Made this display's Home Assistant key");
+            }
+            esphome::noise::psk_t cur;
+            api->get_noise_ctx().load_psk(cur);
+            libre_setup::set_home_assistant(libre_setup::base64(cur.data(), cur.size()), App.get_name().str() + ".local");
+
+# ESPHome's own SHA-256 helper (used for the Account-Id header)
+sha256:
+
+esp32:
+  board: esp32-c3-devkitm-1
+  variant: esp32c3
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Default is 10, and the web server alone can take all of them while a
+      # phone has the settings page open, leaving none for LibreLinkUp/GitHub
+      CONFIG_LWIP_MAX_SOCKETS: "16"
+      # Full Mozilla CA list instead of the "common" subset, so self-hosted
+      # Nightscout sites with less common certificate issuers still verify
+      CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL: "y"
+      CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN: "n"
+      # This chip has less memory to spare than the esp32dev, and secure connections need a
+      # lot at once: run Wi-Fi code from flash instead of RAM (slightly slower Wi-Fi)
+      CONFIG_ESP_WIFI_IRAM_OPT: "n"
+      CONFIG_ESP_WIFI_RX_IRAM_OPT: "n"
+      CONFIG_ESP_PHY_IRAM_OPT: "n"
+
+logger:
+  level: DEBUG
+  # The USB-C socket goes straight to the chip (no USB-serial chip on this board)
+  hardware_uart: USB_SERIAL_JTAG
+
+# Updates come only from your GitHub Pages manifest (or USB). No local network
+# OTA: the firmware is public on GitHub, so a password baked into it wouldn't be secret.
+ota:
+  - platform: http_request
+    # The download blocks the main loop, so the screen is redrawn from here
+    on_begin:
+      - lambda: |-
+          id(fw_phase) = 4;
+          id(fw_progress) = 0;
+          id(screen).update();
+    on_progress:
+      - lambda: |-
+          id(fw_progress) = x;
+          id(screen).update();
+    on_error:
+      - lambda: |-
+          ESP_LOGW("update", "Firmware install failed (free heap %u, largest block %u)",
+                   (unsigned) esp_get_free_heap_size(),
+                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+          id(fw_phase) = 6;
+          id(fw_note) = "Install failed - it tries again in 10 minutes";
+      - delay: 5s
+      - lambda: "id(fw_phase) = 0;"
+      # Try again in 10 minutes rather than waiting for the 6-hour check
+      - delay: 10min
+      - script.execute: fw_check
+
+# Checked only by the fw_check script (so it never overlaps a LibreLinkUp request)
+update:
+  - platform: http_request
+    id: fw_update
+    name: "Firmware"
+    internal: true
+    source: "${update_url}"
+    update_interval: never
+
+# Home Assistant (optional, see the hidden section on the settings page). Each display
+# makes its own encryption key on first start, so the connection is never open.
+# reboot_timeout 0: never restart just because Home Assistant isn't connected.
+api:
+  reboot_timeout: 0s
+  encryption: {}
+
+sensor:
+  # Signal strength as the display sees it, in Home Assistant (history shows any dips)
+  - platform: wifi_signal
+    name: "Wi-Fi signal"
+    update_interval: 60s
+
+# Backlight: off until the first picture is ready, then follows the brightness setting (see
+# the 100 ms interval)
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO3
+    frequency: 20kHz
+
+# Home Assistant also gets: screen on (Full = at the settings-page brightness) or off.
+# Off turns the backlight off; a touch or BOOT turns it back on.
+select:
+  - platform: template
+    id: bright_select
+    name: "Screen brightness"
+    icon: mdi:brightness-6
+    options: ["Full", "Off"]
+    update_interval: 2s
+    lambda: |-
+      return std::string(id(screen_on) ? "Full" : "Off");
+    set_action:
+      - lambda: |-
+          id(screen_on) = x != "Off";
+          id(screen).update();
+      - script.execute: save_soon
+
+# Credentials come from the setup page, never from here
+wifi:
+  id: wifi_comp
+  # Placeholders, not real networks: ESPHome makes room for as many networks as are listed
+  # here, and they're swapped for the ones saved on the setup page before Wi-Fi starts
+  networks:
+    - ssid: "slot 1"
+    - ssid: "slot 2"
+    - ssid: "slot 3"
+    - ssid: "slot 4"
+    - ssid: "slot 5"
+  # ESPHome's default light power saving can stall long downloads (firmware updates)
+  power_save_mode: none
+  # Reconnect straight to the saved router instead of scanning first
+  fast_connect: true
+  # Below the chip's maximum: smaller current spikes when it transmits, and plenty
+  # for a display in the same house as the router
+  output_power: 17dB
+  # No background scans for a better access point (one router: nothing to roam to)
+  post_connect_roaming: false
+  # ESPHome's own restart when offline is off, so the display only restarts for lost Wi-Fi if
+  # the settings-page option is on. A stuck connection is cleared by switching just the
+  # Wi-Fi off and on every 15 min instead (see wifi_cycle).
+  reboot_timeout: 0s
+  ap:
+    ssid: "${setup_ssid}"
+  on_connect:
+    # Keep the setup page reachable on the home network
+    - lambda: "libre_setup::start_lan_server();"
+    - lambda: "id(wifi_lost_ms) = 0;"
+    # Log the last Wi-Fi drop (and tell Home Assistant), then watch for the next one
+    - lambda: |-
+        id(wdrop_armed) = true;
+        if (id(wdrop_count) == 0) {
+          id(wifi_drops).publish_state("None");
+          return;
+        }
+        auto name = [](int r) -> const char * {
+          switch (r) {
+            case WIFI_REASON_AUTH_EXPIRE: return "Auth Expired";
+            case WIFI_REASON_AUTH_LEAVE: return "Auth Leave";
+            case WIFI_REASON_ASSOC_LEAVE: return "Association Leave";
+            case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT: return "4-Way Handshake Timeout";
+            case WIFI_REASON_GROUP_KEY_UPDATE_TIMEOUT: return "Group Key Update Timeout";
+            case WIFI_REASON_BEACON_TIMEOUT: return "Beacon Timeout";
+            case WIFI_REASON_NO_AP_FOUND: return "AP Not Found";
+            case WIFI_REASON_AUTH_FAIL: return "Authentication Failed";
+            case WIFI_REASON_ASSOC_FAIL: return "Association Failed";
+            case WIFI_REASON_HANDSHAKE_TIMEOUT: return "Handshake Failed";
+            case WIFI_REASON_CONNECTION_FAIL: return "Connection Failed";
+            default: return "Other";
+          }
+        };
+        char when[24] = "time unknown";
+        if (id(wdrop_time) > 1600000000LL) {
+          auto t = ESPTime::from_epoch_local((time_t) id(wdrop_time));
+          snprintf(when, sizeof(when), "%02d/%02d %02d:%02d", t.day_of_month, t.month, t.hour, t.minute);
+        }
+        char msg[120];
+        snprintf(msg, sizeof(msg), "%d drops, last %s: %s (%d), largest free block %u", id(wdrop_count), when,
+                 name(id(wdrop_reason)), id(wdrop_reason), (unsigned) id(wdrop_heap));
+        if (id(wdrop_lost_ms) != 0)
+          ESP_LOGW("wifi", "Back after %u s without Wi-Fi. %s", (unsigned) ((millis() - id(wdrop_lost_ms)) / 1000), msg);
+        else
+          ESP_LOGW("wifi", "Before the last restart: %s", msg);
+        id(wdrop_lost_ms) = 0;
+        id(wifi_drops).publish_state(msg);
+    - script.execute: llu_cycle
+    # One update check per boot, after the first reading (fw_check waits for it)
+    - if:
+        condition:
+          lambda: "return !id(fw_checked_since_boot);"
+        then:
+          - lambda: "id(fw_checked_since_boot) = true;"
+          - delay: 2s
+          - script.execute: fw_check
+  # Lost after being connected: the reading stays on screen for 20 min from now
+  on_disconnect:
+    - lambda: "id(wifi_lost_ms) = millis() | 1;"
+
+# Provides the hotspot DNS (so phones open the page automatically) and the
+# Wi-Fi scan list; the page itself comes from libre_setup.h
+captive_portal:
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/London
+
+http_request:
+  # Long enough to ride out a Wi-Fi hiccup mid-download
+  timeout: 30s
+  buffer_size_rx: 4096
+  buffer_size_tx: 4096
+
+# ---- Bluetooth: the Zukka app sees the display as an M5Stack (see m5_link.h).
+#      Off at start-up; switched on at start-up only in Bluetooth mode. ----
+esp32_ble:
+  id: ble_comp
+  name: "${ble_name}"
+  enable_on_boot: false
+
+esp32_ble_server:
+  id: ble_srv
+  model: "${friendly_name}"
+  on_connect:
+    - lambda: |-
+        id(ble_connected) = true;
+        id(ble_authed) = false;
+        id(settings_asked) = false;
+        id(ble_conn_ms) = millis();
+        ESP_LOGI("m5", "Phone connected");
+        id(screen).update();
+  on_disconnect:
+    - lambda: |-
+        id(ble_connected) = false;
+        id(ble_authed) = false;
+        id(ble_lost_ms) = millis();
+        ESP_LOGI("m5", "Phone disconnected");
+        id(screen).update();
+  services:
+    - uuid: "AF6E5F78-706A-43FB-B1F4-C27D7D5C762F"
+      characteristics:
+        - id: m5_char
+          uuid: "6D810E9F-0983-4030-BDA7-C7C9A6A19C1C"
+          write_no_response: true
+          notify: true
+          on_write:
+            then:
+              - lambda: |-
+                  if (x.empty()) return;
+                  auto *c = id(m5_char);
+                  const uint8_t op = x[0];
+                  const std::string txt = m5link::text(x);
+
+                  // ---- Password (the only messages allowed before the phone is checked) ----
+                  if (op == m5link::TX_ASK_PASSWORD) {
+                    // Phone has no password for this display yet
+                    if (id(ble_pw).empty()) {
+                      id(ble_pw) = m5link::new_password();
+                      m5link::send(c, m5link::RX_PASSWORD, id(ble_pw));
+                      id(ble_authed) = true;
+                      ESP_LOGI("m5", "New phone: sent it a Bluetooth password");
+                    } else {
+                      // Already given to a phone since power-up: Zukka says "reset needed"
+                      m5link::send(c, m5link::RX_RESET_NEEDED);
+                      ESP_LOGW("m5", "Phone asked for a password, but one was already given out (unplug to reset)");
+                    }
+                    id(screen).update();
+                    return;
+                  }
+                  if (op == m5link::TX_AUTHENTICATE) {
+                    // Opcode followed straight by the password the phone saved
+                    const std::string got((const char *) x.data() + 1, x.size() - 1);
+                    if (id(ble_pw).empty()) {
+                      // First connection since power-up: give the phone a fresh password
+                      id(ble_pw) = m5link::new_password();
+                      m5link::send(c, m5link::RX_PASSWORD, id(ble_pw));
+                      id(ble_authed) = true;
+                      ESP_LOGI("m5", "Phone reconnected after power-up: sent it a new password");
+                    } else if (got == id(ble_pw)) {
+                      m5link::send(c, m5link::RX_AUTH_OK);
+                      id(ble_authed) = true;
+                      ESP_LOGI("m5", "Phone password OK");
+                    } else {
+                      m5link::send(c, m5link::RX_AUTH_FAIL);
+                      id(ble_authed) = false;
+                      ESP_LOGW("m5", "Wrong password from phone (unplug the display to reset)");
+                    }
+                    id(screen).update();
+                    return;
+                  }
+                  if (!id(ble_authed)) {
+                    ESP_LOGW("m5", "Ignoring message 0x%02X: phone not checked yet", op);
+                    return;
+                  }
+
+                  switch (op) {
+                    case m5link::TX_UTC_OFFSET: {
+                      // Local time minus UTC in seconds; the local time follows
+                      long off = strtol(txt.c_str(), nullptr, 10);
+                      if (off >= -14 * 3600 && off <= 14 * 3600) id(ble_utc_offset) = (int32_t) off;
+                      break;
+                    }
+                    case m5link::TX_LOCAL_TIME: {
+                      // Internet time (SNTP) is used when there is Wi-Fi; the phone's time fills in until then
+                      const long long local = strtoll(txt.c_str(), nullptr, 10);
+                      if (!id(sntp_time).now().is_valid()) m5link::set_clock((int64_t) local - id(ble_utc_offset));
+                      // Once per connection, ask for the settings (this is how units arrive)
+                      if (!id(settings_asked)) {
+                        id(settings_asked) = true;
+                        m5link::send(c, m5link::RX_ASK_SETTINGS);
+                      }
+                      break;
+                    }
+                    case m5link::TX_UNITS:
+                      id(glucose_units) = (txt == "true") ? 1 : 0;
+                      ESP_LOGI("m5", "Units: %s", id(glucose_units) == 1 ? "mg/dL" : "mmol/L");
+                      break;
+                    case m5link::TX_TREND:
+                      // Sent just before the reading it belongs to
+                      id(pending_trend) = m5link::trend(txt);
+                      break;
+                    case m5link::TX_READING: {
+                      // "<mg/dL> <Unix time UTC>"
+                      if (!rx::is_bt(id(data_source).state)) break;
+                      id(last_bt_ms) = millis();
+                      char *end = nullptr;
+                      const long mg = strtol(txt.c_str(), &end, 10);
+                      const long long t = (end != nullptr && *end != '\0') ? strtoll(end, nullptr, 10) : 0;
+                      if (mg <= 0 || mg > 1000 || t < 1600000000LL) {
+                        ESP_LOGW("m5", "Bad reading message '%s'", txt.c_str());
+                        break;
+                      }
+                      // No clock yet (no Wi-Fi, phone didn't send it): a reading that has just arrived is close enough
+                      if (!id(sntp_time).now().is_valid()) m5link::set_clock(t);
+                      ghist::add(t, (int) mg);
+                      id(hist_dirty) = true;
+                      if (!id(has_reading) || t >= id(reading_epoch)) {
+                        id(glucose_mgdl) = (int) mg;
+                        // Same mg/dL -> mmol/L factor as Zukka/xDrip4iOS, so the numbers match the phone
+                        id(glucose_value) = roundf(mg * 0.0555f * 10.0f) / 10.0f;
+                        id(trend_arrow) = id(pending_trend);
+                        id(reading_epoch) = t;
+                        id(patient_name) = "";
+                        id(has_reading) = true;
+                        id(status_msg) = "";
+                        id(status_hint) = "";
+                      }
+                      ESP_LOGI("m5", "Reading %ld mg/dL (%.1f mmol/L), trend %d, %u stored",
+                               mg, mg * 0.0555f, id(pending_trend), (unsigned) ghist::size());
+                      id(screen).update();
+                      break;
+                    }
+                    default:
+                      // Colours, rotation, brightness, battery, power off: not used on this display
+                      ESP_LOGD("m5", "Ignoring message 0x%02X", op);
+                      break;
+                  }
+
+spi:
+  clk_pin: GPIO6
+  mosi_pin: GPIO7
+
+# Settings-page address as a QR code (filled in once the display has an IP)
+qr_code:
+  - id: ip_qr
+    value: "http://192.168.4.1/"
+  # Setup screen: link to the instructions page
+  - id: help_qr
+    value: "${help_url}"
+
+# Source Sans 3 (Google Fonts), same family as the 4" build
+font:
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 400
+    id: f_tiny
+    size: 19
+    bpp: 4
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 400
+    id: f_small
+    size: 26
+    bpp: 4
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 600
+    id: f_time
+    size: 30
+    bpp: 4
+    glyphs: "0123456789:-%"
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 700
+    id: f_value
+    size: 68
+    bpp: 4
+    glyphs: "0123456789.-"
+  # Last part of the IP address, very small at the bottom
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 400
+    id: f_micro
+    size: 12
+    bpp: 4
+    glyphs: "0123456789.v"
+  # Number screen
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 700
+    id: f_huge
+    size: 104
+    bpp: 4
+    glyphs: "0123456789.-"
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 700
+    id: f_delta_b
+    size: 28
+    bpp: 4
+    glyphs: "+-0123456789."
+  # Settings screen
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 600
+    id: f_lbl
+    size: 18
+    bpp: 4
+    glyphs: " +()BDGLNRSUZabcdeghiklnoprstuz"
+  - file:
+      type: gfonts
+      family: Source Sans 3
+      weight: 400
+    id: f_sub
+    size: 15
+    bpp: 4
+    glyphs: " :%0123456789ABDHLNSUV()abcdefghiklmnoprstuz"
+
+# ---- Saved LibreLinkUp login (filled in from the setup page, kept across reboots) ----
+text:
+  - platform: template
+    id: llu_email
+    name: "LibreLinkUp email"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 100
+  - platform: template
+    id: llu_password
+    name: "LibreLinkUp password"
+    internal: true
+    mode: password
+    optimistic: true
+    restore_value: true
+    max_length: 100
+  # Where readings come from: "llu" (LibreLinkUp), "ns" (Nightscout), "ble" (Bluetooth, Zukka)
+  # or "auto" (Zukka, with Nightscout filling in and taking over)
+  - platform: template
+    id: data_source
+    name: "Data source"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    initial_value: "llu"
+    max_length: 4
+  - platform: template
+    id: ns_url
+    name: "Nightscout address"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 100
+  - platform: template
+    id: ns_token
+    name: "Nightscout token"
+    internal: true
+    mode: password
+    optimistic: true
+    restore_value: true
+    max_length: 100
+  # LibreLinkUp server region that worked last time ("" = global server)
+  - platform: template
+    id: llu_region
+    name: "LibreLinkUp region"
+    internal: true
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 8
+
+# Hold BOOT for 5 s: wipe saved Wi-Fi + login + HA key, reboot into setup
+button:
+  - platform: factory_reset
+    id: reset_all
+    name: "Factory reset"
+    internal: true
+
+text_sensor:
+  # Wi-Fi drops so far (kept across restarts), with the time and reason of the last one
+  - platform: template
+    id: wifi_drops
+    name: "Wi-Fi drops"
+    icon: mdi:wifi-alert
+    update_interval: never
+  - platform: wifi_info
+    ip_address:
+      id: ip_addr
+      name: "IP address"
+      internal: true
+      on_value:
+        - lambda: |-
+            if (x.empty() || x == "0.0.0.0") return;
+            id(ip_qr).set_value("http://" + x + "/");
+            ESP_LOGI("setup", "Settings page: http://%s/  (or http://%s.local/)", x.c_str(), App.get_name().c_str());
+    ssid:
+      id: wifi_ssid
+      name: "Wi-Fi network"
+      internal: true
+
+globals:
+  - id: llu_base
+    type: std::string
+    initial_value: '"${llu_start_url}"'
+  - id: llu_token
+    type: std::string
+    initial_value: '""'
+  - id: llu_auth_header
+    type: std::string
+    initial_value: '""'
+  - id: llu_account_id
+    type: std::string
+    initial_value: '""'
+  - id: llu_redirected
+    type: bool
+    initial_value: "false"
+  - id: llu_try
+    type: int
+    initial_value: "0"
+  - id: skip_polls
+    type: int
+    initial_value: "0"
+  - id: status_msg
+    type: std::string
+    initial_value: '"Starting..."'
+  - id: status_hint
+    type: std::string
+    initial_value: '""'
+  - id: has_reading
+    type: bool
+    restore_value: true   # last reading is shown straight away after a reboot
+    initial_value: "false"
+  - id: patient_name
+    type: std::string
+    initial_value: '""'
+  - id: glucose_mgdl
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: glucose_value
+    type: float
+    restore_value: true
+    initial_value: "0"
+  - id: glucose_units
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: trend_arrow
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: reading_epoch
+    type: int64_t
+    restore_value: true
+    initial_value: "0"
+  - id: setup_saved
+    type: bool
+    initial_value: "false"
+  # ---- Wi-Fi drop record (count, time, reason code, largest free memory block), kept
+  #      across restarts; armed while connected so only the first disconnect counts ----
+  - id: wdrop_armed
+    type: bool
+    initial_value: "false"
+  - id: wdrop_count
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: wdrop_reason
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: wdrop_time
+    type: int64_t
+    restore_value: true
+    initial_value: "0"
+  - id: wdrop_heap
+    type: uint32_t
+    restore_value: true
+    initial_value: "0"
+  - id: wdrop_lost_ms
+    type: uint32_t
+    initial_value: "0"
+  # When Wi-Fi was lost (millis, 0 = connected, or not connected since power-up)
+  - id: wifi_lost_ms
+    type: uint32_t
+    initial_value: "0"
+  # Settings page: restart if Wi-Fi is lost for 20 min (off by default); kept across reboots
+  - id: auto_reboot
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  # Last update-check result, for the settings page
+  - id: fw_note
+    type: std::string
+    initial_value: '""'
+  # Update screen: 0 none, 1 checking, 3 available, 4 installing, 6 install failed
+  - id: fw_phase
+    type: int
+    initial_value: "0"
+  - id: fw_progress
+    type: float
+    initial_value: "0"
+  - id: fw_done
+    type: bool
+    initial_value: "false"
+  - id: fw_latest
+    type: std::string
+    initial_value: '""'
+  - id: fw_checked_since_boot
+    type: bool
+    initial_value: "false"
+  - id: llu_patient_id
+    type: std::string
+    initial_value: '""'
+  - id: graph_fetched_ms
+    type: uint32_t
+    initial_value: "0"
+  # Screen on (Full) / off, from Home Assistant; kept across reboots
+  - id: screen_on
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  # Settings-page QR shown until this time (millis), after a short BOOT press
+  - id: info_until
+    type: uint32_t
+    initial_value: "0"
+  # Graph length in hours (3/6/12/24) and light theme, from the settings page; kept across reboots
+  - id: graph_hours
+    type: int
+    restore_value: true
+    initial_value: "6"
+  - id: light_mode
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  # Brightness % (10-100) from the settings page; kept across reboots
+  - id: bright_pct
+    type: int
+    restore_value: true
+    initial_value: "100"
+  # ---- Bluetooth (Zukka). The password is not saved: a new one is made after each
+  #      power-up, and Zukka picks it up by itself. ----
+  - id: ble_connected
+    type: bool
+    initial_value: "false"
+  - id: ble_authed
+    type: bool
+    initial_value: "false"
+  - id: ble_pw
+    type: std::string
+    initial_value: '""'
+  - id: settings_asked
+    type: bool
+    initial_value: "false"
+  - id: ble_lost_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: pending_trend
+    type: int
+    initial_value: "0"
+  - id: ble_utc_offset
+    type: int32_t
+    initial_value: "0"
+  # Bluetooth paused for an update check (switched back on afterwards)
+  - id: ble_paused
+    type: bool
+    initial_value: "false"
+  # New Bluetooth readings since the history was last saved to flash
+  - id: hist_dirty
+    type: bool
+    initial_value: "false"
+  # ---- Zukka + Nightscout ----
+  # When the phone last connected, and last sent a reading (millis)
+  - id: ble_conn_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: last_bt_ms
+    type: uint32_t
+    initial_value: "0"
+  # No readings coming over Bluetooth, so Nightscout has taken over
+  - id: bt_lost
+    type: bool
+    initial_value: "false"
+  # The request being made (see nsfill::plan), and how it went: readings added, -1 = failed
+  - id: ns_count
+    type: int
+    initial_value: "0"
+  - id: ns_before
+    type: int64_t
+    initial_value: "0"
+  - id: ns_added
+    type: int
+    initial_value: "0"
+  - id: ns_more
+    type: bool
+    initial_value: "false"
+  - id: ns_round
+    type: int
+    initial_value: "0"
+  - id: ns_newest_done
+    type: bool
+    initial_value: "false"
+  - id: ns_paused_ble
+    type: bool
+    initial_value: "false"
+  # ---- Touch screen ----
+  # Reading screen shown: 0 graph, 1 number (kept across reboots)
+  - id: page_no
+    type: int
+    restore_value: true
+    initial_value: "0"
+  # Settings screen open, and its Source list
+  - id: settings_open
+    type: bool
+    initial_value: "false"
+  - id: source_open
+    type: bool
+    initial_value: "false"
+  # Restarting to switch Bluetooth on or off (shown on screen)
+  - id: restarting
+    type: bool
+    initial_value: "false"
+  # Graph as one smooth line (like the 4" display) or dots; kept across reboots
+  - id: graph_smooth
+    type: bool
+    restore_value: true
+    initial_value: "true"
+  # Picture turned a quarter turn clockwise (Rotation: Horizontal); kept across reboots
+  - id: turned
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  # Where the current touch started / is now, and whether it only woke the screen
+  - id: t_x0
+    type: int
+    initial_value: "0"
+  - id: t_y0
+    type: int
+    initial_value: "0"
+  - id: t_x
+    type: int
+    initial_value: "0"
+  - id: t_y
+    type: int
+    initial_value: "0"
+  - id: t_wake
+    type: bool
+    initial_value: "false"
+  - id: last_touch_ms
+    type: uint32_t
+    initial_value: "0"
+
+script:
+  # ---- Sign in (handles region redirect + builds the Account-Id hash) ----
+  - id: llu_login
+    mode: single
+    then:
+      - lambda: |-
+          id(llu_redirected) = false;
+          id(status_msg) = "Signing in...";
+          id(status_hint) = "";
+      - http_request.post:
+          url: !lambda 'return id(llu_base) + "/llu/auth/login";'
+          request_headers:
+            Content-Type: application/json
+            Accept: application/json
+            product: llu.android
+            version: "${llu_version}"
+          json: |-
+            root["email"] = id(llu_email).state;
+            root["password"] = id(llu_password).state;
+          capture_response: true
+          max_response_buffer_size: 16kB
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code == 429 || response->status_code == 430) {
+                    ESP_LOGW("llu", "Login rate limited (HTTP %d)", response->status_code);
+                    id(status_msg) = "Server busy";
+                    id(status_hint) = "Waiting 5 min";
+                    id(skip_polls) = 5;
+                    return;
+                  }
+                  if (response->status_code != 200) {
+                    ESP_LOGW("llu", "Login HTTP %d: %.300s", response->status_code, body.c_str());
+                    id(status_msg) = "Sign-in error " + std::to_string(response->status_code);
+                    id(status_hint) = "Retrying in 1 min";
+                    return;
+                  }
+                  bool ok = json::parse_json(body, [](JsonObject root) -> bool {
+                    int status = root["status"] | -1;
+                    JsonObject data = root["data"];
+
+                    // Region redirect: {"status":0,"data":{"redirect":true,"region":"eu2"}}
+                    if (status == 0 && (data["redirect"] | false)) {
+                      std::string region = data["region"] | "";
+                      for (auto &ch : region) ch = (char) tolower((unsigned char) ch);
+                      id(llu_base) = libre_setup::region_url(region);
+                      id(llu_redirected) = true;
+                      ESP_LOGI("llu", "Region redirect to %s", id(llu_base).c_str());
+                      return true;
+                    }
+
+                    // Success: keep token, hash user id for the Account-Id header
+                    const char *token = data["authTicket"]["token"] | "";
+                    if (status == 0 && token[0] != '\0') {
+                      std::string uid = data["user"]["id"] | "";
+                      sha256::SHA256 hasher;
+                      hasher.init();
+                      hasher.add(uid);
+                      hasher.calculate();
+                      char hex[65];
+                      hasher.get_hex(hex);
+                      id(llu_token) = token;
+                      id(llu_auth_header) = std::string("Bearer ") + token;
+                      id(llu_account_id) = hex;
+                      id(status_msg) = "Signed in";
+                      id(status_hint) = "Getting reading...";
+                      // Remember which server worked so next time it goes straight there
+                      std::string region = libre_setup::region_from_url(id(llu_base));
+                      if (region != id(llu_region).state) id(llu_region).make_call().set_value(region).perform();
+                      ESP_LOGI("llu", "Signed in OK on %s", id(llu_base).c_str());
+                      return true;
+                    }
+
+                    const char *err = root["error"]["message"] | "";
+                    ESP_LOGW("llu", "Login status %d %s (%s)", status, err, id(llu_base).c_str());
+                    if (status == 2) {
+                      id(status_msg) = "Can't sign in";
+                      id(status_hint) = "Check email/password";
+                    } else if (status == 4) {
+                      id(status_msg) = "Action needed";
+                      id(status_hint) = "Open LibreLinkUp app";
+                    } else {
+                      id(status_msg) = "Sign-in status " + std::to_string(status);
+                      id(status_hint) = "Retrying in 1 min";
+                    }
+                    return true;
+                  });
+                  if (!ok) {
+                    id(status_msg) = "Bad reply";
+                    id(status_hint) = "Retrying in 1 min";
+                  }
+          on_error:
+            then:
+              - lambda: |-
+                  id(status_msg) = "Can't reach server";
+                  id(status_hint) = "Retrying in 1 min";
+
+  # ---- Fetch latest reading from the first shared connection ----
+  - id: llu_fetch
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda 'return id(llu_base) + "/llu/connections";'
+          request_headers:
+            Accept: application/json
+            product: llu.android
+            version: "${llu_version}"
+            Authorization: !lambda "return id(llu_auth_header).c_str();"
+            Account-Id: !lambda "return id(llu_account_id).c_str();"
+          capture_response: true
+          max_response_buffer_size: 16kB
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code == 401) {
+                    ESP_LOGW("llu", "Token rejected, will sign in again");
+                    id(llu_token) = "";
+                    return;
+                  }
+                  if (response->status_code == 429 || response->status_code == 430) {
+                    ESP_LOGW("llu", "Rate limited (HTTP %d)", response->status_code);
+                    id(skip_polls) = 5;
+                    return;
+                  }
+                  if (response->status_code != 200) {
+                    ESP_LOGW("llu", "Connections HTTP %d: %.300s", response->status_code, body.c_str());
+                    id(status_msg) = "Server error " + std::to_string(response->status_code);
+                    id(status_hint) = "Retrying in 1 min";
+                    return;
+                  }
+                  bool ok = json::parse_json(body, [](JsonObject root) -> bool {
+                    int status = root["status"] | -1;
+                    if (status != 0) {
+                      const char *err = root["error"]["message"] | "";
+                      ESP_LOGW("llu", "Connections status %d %s", status, err);
+                      id(llu_token) = "";
+                      id(status_msg) = "Server status " + std::to_string(status);
+                      id(status_hint) = "Signing in again";
+                      return true;
+                    }
+                    JsonArray conns = root["data"].as<JsonArray>();
+                    if (conns.isNull() || conns.size() == 0) {
+                      id(has_reading) = false;
+                      id(status_msg) = "Nobody sharing yet";
+                      id(status_hint) = "Accept invite in app";
+                      return true;
+                    }
+                    JsonObject c = conns[0];
+                    id(llu_patient_id) = std::string(c["patientId"] | "");
+                    JsonObject gm = c["glucoseMeasurement"];
+                    if (gm.isNull()) {
+                      id(has_reading) = false;
+                      id(status_msg) = "No sensor data";
+                      id(status_hint) = "Check their sensor";
+                      return true;
+                    }
+                    id(patient_name) = std::string(c["firstName"] | "");
+                    id(glucose_mgdl) = gm["ValueInMgPerDl"] | 0;
+                    id(glucose_value) = gm["Value"] | 0.0f;
+                    id(glucose_units) = gm["GlucoseUnits"] | 0;
+                    id(trend_arrow) = gm["TrendArrow"] | 0;
+
+                    // FactoryTimestamp is UTC, e.g. "12/17/2026 6:25:00 PM"
+                    const char *ts = gm["FactoryTimestamp"] | "";
+                    int64_t epoch = libre_setup::parse_llu_time(ts);
+                    id(reading_epoch) = epoch;
+                    ghist::add(epoch, id(glucose_mgdl));
+                    id(has_reading) = true;
+                    id(status_msg) = "";
+                    id(status_hint) = "";
+                    ESP_LOGI("llu", "%s: %d mg/dL (value %.1f, units %d), trend %d, at %s UTC",
+                             id(patient_name).c_str(), id(glucose_mgdl), id(glucose_value),
+                             id(glucose_units), id(trend_arrow), ts);
+                    return true;
+                  });
+                  if (!ok) {
+                    id(status_msg) = "Bad reply";
+                    id(status_hint) = "Retrying in 1 min";
+                  }
+          on_error:
+            then:
+              - lambda: |-
+                  id(status_msg) = "Can't reach server";
+                  id(status_hint) = "Retrying in 1 min";
+
+  # ---- One poll: sign in if needed (twice if redirected), then fetch ----
+  - id: llu_cycle
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              // Bluetooth readings arrive by themselves
+              if (rx::is_bt(id(data_source).state)) return false;
+              if (id(fw_check).is_running()) return false;
+              if (id(skip_polls) > 0) { id(skip_polls)--; return false; }
+              if (!id(wifi_comp).is_connected()) return false;
+              if (id(data_source).state == "ns") {
+                if (id(ns_url).state.empty()) {
+                  id(status_msg) = "Nightscout address";
+                  id(status_hint) = "not set yet";
+                  return false;
+                }
+                return true;
+              }
+              if (id(llu_email).state.empty() || id(llu_password).state.empty()) {
+                id(status_msg) = "LibreLinkUp login";
+                id(status_hint) = "not set yet";
+                return false;
+              }
+              return true;
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(data_source).state == "ns";'
+                then:
+                  # Nightscout: one request gives the reading and the graph history
+                  - script.execute: ns_fetch
+                  - script.wait: ns_fetch
+                else:
+                  - if:
+                      condition:
+                        lambda: "return id(llu_token).empty();"
+                      then:
+                        # Start at the server that worked last time (or the global one)
+                        - lambda: |-
+                            id(llu_try) = 0;
+                            id(llu_base) = libre_setup::region_url(id(llu_region).state);
+                            id(llu_redirected) = true;
+                        # Follow at most one region redirect
+                        - while:
+                            condition:
+                              lambda: "return id(llu_token).empty() && id(llu_redirected) && id(llu_try)++ < 2;"
+                            then:
+                              - script.execute: llu_login
+                              - script.wait: llu_login
+                  - if:
+                      condition:
+                        lambda: "return !id(llu_token).empty();"
+                      then:
+                        - script.execute: llu_fetch
+                        - script.wait: llu_fetch
+                  # History backfill: on start, then every 5 min (live readings are added as they come)
+                  - if:
+                      condition:
+                        lambda: |-
+                          return !id(llu_token).empty() && !id(llu_patient_id).empty() &&
+                                 (id(graph_fetched_ms) == 0 || millis() - id(graph_fetched_ms) > 300000);
+                      then:
+                        - script.execute: llu_graph
+                        - script.wait: llu_graph
+
+  # ---- Change where readings come from (Settings screen or the web page), using the details
+  #      already saved. Your own readings (Nightscout, Bluetooth) stay on the graph unless
+  #      fresh is true. Going to or from Bluetooth needs a restart afterwards, so
+  #      readings to keep are saved to flash. ----
+  - id: set_source
+    mode: queued
+    max_runs: 2
+    parameters:
+      src: string
+      fresh: bool
+    then:
+      - lambda: |-
+          const std::string old = id(data_source).state;
+          ESP_LOGI("source", "Readings from %s (was %s)", src.c_str(), old.c_str());
+          auto now = id(sntp_time).now();
+          // Keep the Bluetooth readings so far, for next time
+          if (rx::is_bt(old) && id(hist_dirty) && now.is_valid()) {
+            gstore::save(now.timestamp);
+            id(hist_dirty) = false;
+          }
+          if (src != old) id(data_source).make_call().set_value(src).perform();
+          if (fresh || !rx::is_own(src) || !rx::is_own(old)) {
+            ghist::clear();
+            id(has_reading) = false;
+          } else if (rx::is_bt(src) && !rx::is_bt(old) && now.is_valid()) {
+            // Nightscout -> Bluetooth: carry the readings through the restart, along with any
+            // Bluetooth ones saved earlier
+            gstore::load();
+            gstore::save(now.timestamp);
+            ESP_LOGI("source", "Carrying %u readings over", (unsigned) ghist::size());
+          }
+          nsfill::dead().clear();
+          id(graph_fetched_ms) = 0;
+          id(llu_token) = "";
+          id(llu_base) = "${llu_start_url}";
+          id(llu_patient_id) = "";
+          id(skip_polls) = 0;
+
+  # Source picked on the Settings screen
+  - id: pick_source
+    mode: single
+    parameters:
+      src: string
+    then:
+      - lambda: |-
+          const std::string old = id(data_source).state;
+          if (src == old) return;
+          id(set_source).execute(src, false);
+          id(source_open) = false;
+          id(settings_open) = false;
+          if (rx::is_bt(src) != rx::is_bt(old)) {
+            id(restarting) = true;
+            id(screen).update();
+            id(reboot_soon).execute();
+            return;
+          }
+          id(status_msg) = "Loading...";
+          id(status_hint) = "";
+          id(save_soon).execute();
+          if (src == "auto") {
+            if (id(wifi_comp).is_connected() && !id(fw_check).is_running()) id(auto_fill).execute();
+          } else {
+            id(llu_cycle).execute();
+          }
+          id(screen).update();
+
+  # ---- Zukka + Nightscout: at power-up, get missing readings from Nightscout, then switch
+  #      Bluetooth on (in that order, so the request has plenty of memory) ----
+  - id: auto_start
+    mode: single
+    then:
+      - wait_until:
+          condition:
+            lambda: "return id(wifi_comp).is_connected();"
+          timeout: 25s
+      - if:
+          condition:
+            lambda: "return id(wifi_comp).is_connected();"
+          then:
+            - wait_until:
+                condition:
+                  lambda: "return id(sntp_time).now().is_valid();"
+                timeout: 15s
+            - lambda: "id(bt_lost) = true;"
+            - script.execute: auto_fill
+            - script.wait: auto_fill
+      - lambda: |-
+          ESP_LOGI("m5", "Bluetooth on, waiting for the phone");
+          id(bt_lost) = false;
+          id(ble_lost_ms) = millis();
+          id(ble_comp).enable();
+
+  # Ask Nightscout for whatever is missing: up to 8 requests, newest readings first
+  - id: auto_fill
+    mode: single
+    then:
+      - lambda: |-
+          id(ns_more) = true;
+          id(ns_round) = 0;
+          id(ns_newest_done) = false;
+          id(ns_paused_ble) = false;
+      - while:
+          condition:
+            lambda: |-
+              if (!id(ns_more) || id(ns_round)++ >= 8) return false;
+              if (!id(wifi_comp).is_connected() || id(ns_url).state.empty()) return false;
+              auto now = id(sntp_time).now();
+              if (!now.is_valid()) return false;
+              const int64_t win = (int64_t) std::max(6, std::min(24, id(graph_hours))) * 3600;
+              const auto p = nsfill::plan(now.timestamp, win, id(bt_lost), id(ns_newest_done), millis());
+              if (!p.go) return false;
+              id(ns_count) = p.count;
+              id(ns_before) = p.before;
+              return true;
+          then:
+            # Bluetooth and a secure connection together may not fit in this chip's memory
+            - if:
+                condition:
+                  lambda: |-
+                    const unsigned fr = esp_get_free_heap_size(), big = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+                    const bool pause = id(ble_comp).is_active() && (fr < 80000 || big < 45000);
+                    ESP_LOGD("auto", "Free heap %u, largest block %u%s", fr, big, pause ? ": pausing Bluetooth" : "");
+                    return pause;
+                then:
+                  - lambda: |-
+                      id(ns_paused_ble) = true;
+                      if (id(ble_connected)) id(ble_lost_ms) = millis();
+                      id(ble_comp).disable();
+                      id(ble_connected) = false;
+                      id(ble_authed) = false;
+                  - delay: 1s
+            - script.execute: ns_ask
+            - script.wait: ns_ask
+            - lambda: |-
+                if (id(ns_added) < 0) {
+                  id(ns_more) = false;   // failed: try again next minute
+                } else if (id(ns_before) == 0) {
+                  id(ns_newest_done) = true;
+                } else if (id(ns_added) == 0) {
+                  nsfill::nothing_for(id(ns_before), millis());
+                }
+      - lambda: |-
+          if (id(ns_paused_ble)) {
+            id(ns_paused_ble) = false;
+            id(ble_comp).enable();
+          }
+          id(screen).update();
+
+  # One Nightscout request
+  - id: ns_ask
+    mode: single
+    then:
+      - lambda: "id(ns_added) = -1;"
+      - http_request.get:
+          url: !lambda |-
+            nsfill::Plan p;
+            p.count = id(ns_count);
+            p.before = id(ns_before);
+            return nsfill::url(id(ns_url).state, id(ns_token).state, p);
+          request_headers:
+            Accept: text/plain
+          capture_response: true
+          max_response_buffer_size: 20kB
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("auto", "Nightscout HTTP %d: %.200s", response->status_code, body.c_str());
+                    id(status_msg) = "Nightscout error " + std::to_string(response->status_code);
+                    id(status_hint) = (response->status_code == 401 || response->status_code == 403)
+                                          ? "Check access token" : "Check the address";
+                    return;
+                  }
+                  const auto r = nsfill::read(body);
+                  id(ns_added) = r.added;
+                  if (r.added > 0) id(hist_dirty) = true;
+                  ESP_LOGI("auto", "Nightscout (%s): %d readings, %d new, %u stored", id(ns_before) ? "older gap" : "newest",
+                           r.lines, r.added, (unsigned) ghist::size());
+                  // Newer than what's on screen: show it
+                  if (r.lines > 0 && (!id(has_reading) || r.t > id(reading_epoch))) {
+                    id(glucose_mgdl) = r.mg;
+                    // Same mg/dL -> mmol/L factor as Zukka, so the number doesn't shift between the two
+                    id(glucose_value) = roundf(r.mg * 0.0555f * 10.0f) / 10.0f;
+                    id(trend_arrow) = libre_setup::ns_trend(r.dir);
+                    id(reading_epoch) = r.t;
+                    id(patient_name) = "";
+                    id(has_reading) = true;
+                    id(status_msg) = "";
+                    id(status_hint) = "";
+                  }
+                  id(screen).update();
+          on_error:
+            then:
+              - lambda: |-
+                  ESP_LOGW("auto", "Can't reach Nightscout");
+                  id(status_msg) = "Can't reach Nightscout";
+                  id(status_hint) = "Retrying in 1 min";
+
+  # ---- Save settings to flash a few seconds after a change ----
+  - id: save_soon
+    mode: restart
+    then:
+      - delay: 5s
+      - lambda: "esphome::global_preferences->sync();"
+
+  # ---- Restart after a new Wi-Fi network is saved (gives the page time to get its reply) ----
+  - id: reboot_soon
+    mode: single
+    then:
+      - delay: 2s
+      - lambda: |-
+          esphome::global_preferences->sync();
+          App.safe_reboot();
+
+  # ---- Wi-Fi off and on again, to clear a stuck connection without restarting ----
+  - id: wifi_cycle
+    mode: single
+    then:
+      - lambda: |-
+          ESP_LOGW("wifi", "No Wi-Fi for 15 min: switching Wi-Fi off and on");
+          id(wifi_comp).disable();
+      - delay: 2s
+      - lambda: "id(wifi_comp).enable();"
+
+  # ---- Nightscout: latest reading + history (one per minute of the graph length first
+  #      time, e.g. 360 for 6 h, then the last 12).
+  #      Uses the plain-text list (date, sgv, direction, device per line, newest first)
+  #      instead of JSON, which is about 5x smaller. If the reply is cut at the buffer
+  #      size, only the oldest lines are lost. ----
+  - id: ns_fetch
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda |-
+            std::string u = id(ns_url).state + "/api/v1/entries/sgv.txt?count=" +
+                            (id(graph_fetched_ms) == 0 ? std::to_string(std::max(3, std::min(24, id(graph_hours))) * 60)
+                                                       : std::string("12"));
+            if (!id(ns_token).state.empty()) u += "&token=" + id(ns_token).state;
+            return u;
+          request_headers:
+            Accept: text/plain
+          capture_response: true
+          max_response_buffer_size: 32kB
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("ns", "Nightscout HTTP %d: %.200s", response->status_code, body.c_str());
+                    id(status_msg) = "Nightscout error " + std::to_string(response->status_code);
+                    id(status_hint) = (response->status_code == 401 || response->status_code == 403)
+                                          ? "Check access token" : "Check the address";
+                    return;
+                  }
+                  // Each line: "dateString" <tab> date(ms) <tab> sgv <tab> "direction" <tab> "device"
+                  const bool cut = body.size() >= 32000;  // reply was cut short: last line may be partial
+                  struct Pt { int64_t t; int mg; std::string dir; };
+                  std::vector<Pt> v;
+                  size_t pos = 0;
+                  while (pos < body.size()) {
+                    size_t eol = body.find('\n', pos);
+                    if (eol == std::string::npos) {
+                      if (cut) break;           // partial line at the cut: skip it
+                      eol = body.size();        // last line of a complete reply
+                    }
+                    std::string line = body.substr(pos, eol - pos);
+                    pos = eol + 1;
+                    // Split on tab (or comma, if the server sends CSV)
+                    std::vector<std::string> f;
+                    size_t s = 0;
+                    for (size_t i = 0; i <= line.size(); i++) {
+                      if (i == line.size() || line[i] == '\t' || line[i] == ',') {
+                        std::string x = line.substr(s, i - s);
+                        while (!x.empty() && (x.back() == '\r' || x.back() == '"' || x.back() == ' ')) x.pop_back();
+                        while (!x.empty() && (x.front() == '"' || x.front() == ' ')) x.erase(0, 1);
+                        f.push_back(x);
+                        s = i + 1;
+                      }
+                    }
+                    if (f.size() < 3) continue;
+                    const int64_t t = (int64_t) (strtoll(f[1].c_str(), nullptr, 10) / 1000LL);
+                    const int mg = atoi(f[2].c_str());
+                    if (mg > 0 && t > 0) v.push_back({t, mg, f.size() > 3 ? f[3] : std::string()});
+                  }
+                  if (v.empty()) {
+                    ESP_LOGW("ns", "No readings in reply (%u bytes): %.120s", (unsigned) body.size(), body.c_str());
+                    id(has_reading) = false;
+                    id(status_msg) = body.empty() ? "No readings yet" : "Bad reply";
+                    id(status_hint) = body.empty() ? "on Nightscout" : "Is this a Nightscout site?";
+                    return;
+                  }
+                  std::sort(v.begin(), v.end(), [](const Pt &a, const Pt &b) { return a.t < b.t; });
+                  for (const Pt &p : v) ghist::add(p.t, p.mg);
+                  const int n = (int) v.size();
+                  id(graph_fetched_ms) = millis() | 1;
+                  const Pt &last = v.back();
+                  id(glucose_mgdl) = last.mg;
+                  id(glucose_value) = roundf(last.mg / 18.0f * 10.0f) / 10.0f;
+                  id(glucose_units) = 0;  // mmol/L
+                  id(trend_arrow) = libre_setup::ns_trend(last.dir);
+                  id(reading_epoch) = last.t;
+                  id(patient_name) = "";
+                  id(has_reading) = true;
+                  id(status_msg) = "";
+                  id(status_hint) = "";
+                  const float hrs = n > 1 ? (float) (last.t - v.front().t) / 3600.0f : 0.0f;
+                  ESP_LOGI("ns", "%d mg/dL (%.1f mmol/L) %s, %d points covering %.1f h (%u bytes%s)", last.mg,
+                           id(glucose_value), last.dir.c_str(), n, hrs, (unsigned) body.size(), cut ? ", cut" : "");
+          on_error:
+            then:
+              - lambda: |-
+                  id(status_msg) = "Can't reach Nightscout";
+                  id(status_hint) = "Retrying in 1 min";
+
+  # ---- Fetch the last ~12 h of LibreLinkUp readings for the graph ----
+  - id: llu_graph
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda 'return id(llu_base) + "/llu/connections/" + id(llu_patient_id) + "/graph";'
+          request_headers:
+            Accept: application/json
+            product: llu.android
+            version: "${llu_version}"
+            Authorization: !lambda "return id(llu_auth_header).c_str();"
+            Account-Id: !lambda "return id(llu_account_id).c_str();"
+          capture_response: true
+          max_response_buffer_size: 40kB
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code == 401) {
+                    id(llu_token) = "";
+                    return;
+                  }
+                  if (response->status_code != 200) {
+                    ESP_LOGW("llu", "Graph HTTP %d", response->status_code);
+                    return;
+                  }
+                  // Only keep the two fields per point that the graph needs
+                  JsonDocument filter;
+                  filter["status"] = true;
+                  filter["data"]["graphData"][0]["FactoryTimestamp"] = true;
+                  filter["data"]["graphData"][0]["ValueInMgPerDl"] = true;
+                  JsonDocument doc;
+                  DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+                  if (err || (doc["status"] | -1) != 0) {
+                    ESP_LOGW("llu", "Graph parse failed: %s (%u bytes)", err.c_str(), (unsigned) body.size());
+                    return;
+                  }
+                  JsonArray pts = doc["data"]["graphData"].as<JsonArray>();
+                  int n = 0;
+                  for (JsonObject p : pts) {
+                    int64_t t = libre_setup::parse_llu_time(p["FactoryTimestamp"] | "");
+                    int mg = p["ValueInMgPerDl"] | 0;
+                    if (t > 0 && mg > 0) { ghist::add(t, mg); n++; }
+                  }
+                  id(graph_fetched_ms) = millis() | 1;
+                  ESP_LOGI("llu", "Graph: %d history points (%u bytes), %u readings stored",
+                           n, (unsigned) body.size(), (unsigned) ghist::size());
+          on_error:
+            then:
+              - logger.log:
+                  level: WARN
+                  format: "Graph request failed"
+
+  # ---- Firmware update check, shown on screen ----
+  - id: fw_check
+    mode: single
+    then:
+      # Never at the same time as a LibreLinkUp or Nightscout request
+      - script.wait: llu_cycle
+      - script.wait: auto_start
+      - script.wait: auto_fill
+      - if:
+          condition:
+            lambda: "return id(wifi_comp).is_connected();"
+          then:
+            # Bluetooth mode: pause Bluetooth during the check (and install), so the secure
+            # download has enough memory on this board. The phone reconnects afterwards.
+            - if:
+                condition:
+                  lambda: 'return rx::is_bt(id(data_source).state) && id(ble_comp).is_active();'
+                then:
+                  - lambda: |-
+                      ESP_LOGI("m5", "Pausing Bluetooth for the update check");
+                      id(ble_paused) = true;
+                      id(ble_comp).disable();
+                      id(ble_connected) = false;
+                      id(ble_authed) = false;
+                      id(ble_lost_ms) = millis();
+                  - delay: 1s
+            # Checked silently; the screen only changes if an update will be installed
+            - lambda: "id(fw_done) = false;"
+            - component.update: fw_update
+            - wait_until:
+                condition:
+                  lambda: "return id(fw_done);"
+                timeout: 25s
+            - lambda: |-
+                // Result for the settings page
+                auto up_to_date = []() {
+                  auto n = id(sntp_time).now();
+                  char b[40];
+                  if (n.is_valid()) snprintf(b, sizeof(b), "Up to date (checked %02d:%02d)", n.hour, n.minute);
+                  else snprintf(b, sizeof(b), "Up to date");
+                  id(fw_note) = b;
+                };
+                if (!id(fw_done)) {
+                  ESP_LOGW("update", "Update check failed");
+                  id(fw_phase) = 0;
+                  id(fw_note) = "Couldn't check - try again later";
+                } else if (id(fw_update).state == update::UPDATE_STATE_AVAILABLE) {
+                  id(fw_latest) = id(fw_update).update_info.latest_version;
+                  // Only install a HIGHER version (major.minor.patch), never downgrade
+                  auto newer = [](const std::string &a, const char *b) {
+                    int a1 = 0, a2 = 0, a3 = 0, b1 = 0, b2 = 0, b3 = 0;
+                    sscanf(a.c_str(), "%d.%d.%d", &a1, &a2, &a3);
+                    sscanf(b, "%d.%d.%d", &b1, &b2, &b3);
+                    if (a1 != b1) return a1 > b1;
+                    if (a2 != b2) return a2 > b2;
+                    return a3 > b3;
+                  };
+                  if (newer(id(fw_latest), "${fw_version}")) {
+                    ESP_LOGI("update", "Update %s available (running ${fw_version})", id(fw_latest).c_str());
+                    id(fw_phase) = 3;
+                    id(fw_note) = "Installing version " + id(fw_latest) + " - the display restarts when it's done";
+                  } else {
+                    ESP_LOGW("update", "Ignoring %s from manifest: not newer than ${fw_version}", id(fw_latest).c_str());
+                    id(fw_phase) = 0;
+                    up_to_date();
+                  }
+                } else {
+                  ESP_LOGI("update", "Up to date (${fw_version})");
+                  id(fw_phase) = 0;
+                  up_to_date();
+                }
+            - if:
+                condition:
+                  lambda: "return id(fw_phase) == 3;"
+                then:
+                  # Show "Update available" briefly, then install
+                  - delay: 4s
+                  - lambda: |-
+                      ESP_LOGI("update", "Starting install (free heap %u, largest block %u)",
+                               (unsigned) esp_get_free_heap_size(),
+                               (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+                  - update.perform: fw_update
+            # Bluetooth back on (a successful install restarts before getting here)
+            - lambda: |-
+                if (id(ble_paused)) {
+                  id(ble_paused) = false;
+                  id(ble_comp).enable();
+                  ESP_LOGI("m5", "Bluetooth back on");
+                }
+
+interval:
+  # Backlight follows the brightness and screen on/off (always on for an update)
+  - interval: 100ms
+    then:
+      - lambda: |-
+          // Rotation, before the backlight comes on
+          const auto rot = id(turned) ? display::DISPLAY_ROTATION_90_DEGREES : display::DISPLAY_ROTATION_0_DEGREES;
+          if (id(screen).get_rotation() != rot) {
+            id(screen).set_rotation(rot);
+            id(screen).update();
+          }
+          static float last = -1.0f;
+          const float want = (id(screen_on) || id(fw_phase) != 0)
+                                 ? std::max(10, std::min(100, id(bright_pct))) / 100.0f : 0.0f;
+          if (want != last) {
+            last = want;
+            id(backlight_pwm).set_level(want);
+          }
+          // Settings close by themselves after a minute untouched
+          if (id(settings_open) && millis() - id(last_touch_ms) > 60000) {
+            id(settings_open) = false;
+            id(source_open) = false;
+            id(screen).update();
+          }
+          // Zukka + Nightscout: has Bluetooth stopped? (phone gone 2 min, or nothing for 6.5 min)
+          if (id(data_source).state == "auto" && !id(auto_start).is_running()) {
+            const uint32_t heard = (int32_t) (id(last_bt_ms) - id(ble_conn_ms)) > 0 ? id(last_bt_ms) : id(ble_conn_ms);
+            const bool lost = id(ble_connected) ? millis() - heard > 390000 : millis() - id(ble_lost_ms) > 120000;
+            if (lost != id(bt_lost)) {
+              id(bt_lost) = lost;
+              ESP_LOGI("auto", "%s", lost ? "No readings over Bluetooth: using Nightscout" : "Back on Bluetooth");
+            }
+          }
+  - interval: 6h
+    then:
+      - script.execute: fw_check
+  - interval: 60s
+    then:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (now.is_valid()) ghist::prune(now.timestamp);
+          ESP_LOGD("mem", "Free heap %u, largest block %u",
+                   (unsigned) esp_get_free_heap_size(),
+                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+      - script.execute: llu_cycle
+      # Zukka + Nightscout: anything missing, or Bluetooth stopped?
+      - if:
+          condition:
+            lambda: |-
+              return id(data_source).state == "auto" && id(wifi_comp).is_connected() && !id(auto_start).is_running() &&
+                     !id(auto_fill).is_running() && !id(fw_check).is_running() && !id(restarting);
+          then:
+            - script.execute: auto_fill
+  # Bluetooth readings: save to flash every 5 min (only if something new arrived)
+  - interval: 5min
+    then:
+      - lambda: |-
+          if (!rx::is_bt(id(data_source).state) || !id(hist_dirty)) return;
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) return;
+          gstore::save(now.timestamp);
+          id(hist_dirty) = false;
+          ESP_LOGI("store", "Saved Bluetooth readings to flash");
+  # Pick up anything saved on the setup page, and give the page a fresh status
+  - interval: 500ms
+    then:
+      - lambda: |-
+          libre_setup::handle_forget();
+          libre_setup::service_scan();
+          libre_setup::Submitted sub;
+          if (libre_setup::take(sub)) {
+            ESP_LOGI("setup", "Setup page saved (Wi-Fi: '%s', readings: %s)", sub.ssid.c_str(), sub.source.c_str());
+            id(setup_saved) = true;
+            bool fresh = false;   // start the graph again
+            if (sub.source == "ns" || sub.source == "auto") {
+              std::string u = sub.ns_url;
+              while (!u.empty() && (u.back() == '/' || u.back() == ' ')) u.pop_back();
+              // A different Nightscout site may be somebody else's
+              if (!u.empty() && !id(ns_url).state.empty() && u != id(ns_url).state) fresh = true;
+              if (!u.empty()) id(ns_url).make_call().set_value(u).perform();
+              if (!sub.ns_token.empty()) id(ns_token).make_call().set_value(sub.ns_token).perform();
+            } else if (sub.source != "ble") {
+              if (!sub.email.empty()) id(llu_email).make_call().set_value(sub.email).perform();
+              if (!sub.password.empty()) id(llu_password).make_call().set_value(sub.password).perform();
+              if (!sub.email.empty()) id(llu_region).make_call().set_value("").perform();
+            }
+            const bool valid = sub.source == "ns" || sub.source == "llu" || rx::is_bt(sub.source);
+            const std::string old = id(data_source).state;
+            const std::string src = valid ? sub.source : old;
+            // Bluetooth is only set up at start-up on this board, so switching to or from it restarts
+            const bool ble_change = rx::is_bt(src) != rx::is_bt(old);
+            id(set_source).execute(src, fresh);
+            if (!sub.ssid.empty()) {
+              id(status_msg) = "Joining Wi-Fi...";
+              id(status_hint) = sub.ssid;
+              // Add it to the saved networks, then restart so Wi-Fi starts with the
+              // full list. If no saved network can be joined, the setup hotspot
+              // comes back after ap_timeout (90 s)
+              libre_setup::remember_network(sub.ssid, sub.psk);
+              id(restarting) = true;
+              id(reboot_soon).execute();
+            } else if (ble_change) {
+              id(status_msg) = "Restarting...";
+              id(status_hint) = "";
+              id(restarting) = true;
+              id(reboot_soon).execute();
+            } else if (src == "auto") {
+              if (id(wifi_comp).is_connected() && !id(fw_check).is_running()) id(auto_fill).execute();
+            } else if (src != "ble" && id(wifi_comp).is_connected()) {
+              id(status_msg) = "Signing in...";
+              id(status_hint) = "";
+              id(llu_cycle).execute();
+            }
+            id(screen).update();
+          }
+          const bool ap = id(wifi_comp).is_ap_active() && !id(wifi_comp).is_connected();
+          std::string status;
+          if (ap && !id(setup_saved) && !rx::is_bt(id(data_source).state)) {
+            status = "Waiting for setup";
+          } else if (id(has_reading)) {
+            status = "Working - showing readings";
+            if (id(data_source).state == "auto")
+              status = id(bt_lost) ? "Working - readings from Nightscout (no Bluetooth)" : "Working - readings over Bluetooth";
+          } else if (rx::is_bt(id(data_source).state)) {
+            status = id(ble_connected) ? "Phone connected - waiting for a reading"
+                                       : "Waiting for the phone - in Zukka, add an M5Stack";
+          } else {
+            status = id(status_msg);
+            if (!id(status_hint).empty()) status += " - " + id(status_hint);
+          }
+          libre_setup::publish(id(llu_email).state, !id(llu_password).state.empty(),
+                               id(wifi_ssid).state, status, ap, id(data_source).state,
+                               id(ns_url).state, !id(ns_token).state.empty());
+          // Display section: graph length, theme and brightness, applied straight away
+          int gh = 6, br = 100;
+          bool lt = false;
+          if (libre_setup::take_display(gh, lt, br)) {
+            if (gh == 3 || gh == 6 || gh == 12 || gh == 24) {
+              // A longer graph on Nightscout fetches the extra history
+              if (gh > id(graph_hours) && id(data_source).state == "ns") id(graph_fetched_ms) = 0;
+              id(graph_hours) = gh;
+            }
+            id(light_mode) = lt;
+            if (br >= 10 && br <= 100) id(bright_pct) = br;
+            ESP_LOGI("setup", "Display: %d h graph, %s theme, brightness %d%%", id(graph_hours),
+                     id(light_mode) ? "light" : "dark", id(bright_pct));
+            id(save_soon).execute();
+            id(screen).update();
+          }
+          libre_setup::publish_display(id(graph_hours), id(light_mode), id(bright_pct));
+          // Device section: restart option and "Check for updates"
+          bool ar = false;
+          if (libre_setup::take_auto_reboot(ar)) {
+            id(auto_reboot) = ar;
+            ESP_LOGI("setup", "Restart if Wi-Fi is lost for 20 min: %s", ar ? "on" : "off");
+            id(save_soon).execute();
+          }
+          if (libre_setup::take_fw_check()) {
+            if (id(fw_check).is_running() || id(fw_phase) != 0) {
+              if (id(fw_phase) == 0) id(fw_note) = "Checking...";
+            } else if (!id(wifi_comp).is_connected()) {
+              id(fw_note) = "Not on Wi-Fi - try again later";
+            } else {
+              ESP_LOGI("update", "Update check asked for on the settings page");
+              id(fw_note) = "Checking...";
+              id(fw_check).execute();
+            }
+          }
+          libre_setup::publish_device(id(auto_reboot), id(fw_note), id(fw_check).is_running() || id(fw_phase) != 0);
+  # Every 15 min without Wi-Fi: switch it off and on. Not before setup, or while a phone is
+  # on the setup hotspot.
+  - interval: 10s
+    then:
+      - lambda: |-
+          static uint32_t since = 0;
+          if (id(wifi_comp).is_connected() || libre_setup::nets().count == 0) {
+            since = millis();
+            return;
+          }
+          if (millis() - since < 15UL * 60UL * 1000UL) return;
+          wifi_sta_list_t sta{};
+          if (esp_wifi_ap_get_sta_list(&sta) == ESP_OK && sta.num > 0) return;
+          since = millis();
+          id(wifi_cycle).execute();
+  # Settings-page option: restart after 20 min without Wi-Fi (since it was lost, or since
+  # start-up if it hasn't joined since), then every 20 min while it's still missing. Not
+  # while the display is still being set up, or while a phone is on the setup hotspot.
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (!id(auto_reboot) || id(wifi_comp).is_connected()) return;
+          if (millis() - id(wifi_lost_ms) < 20UL * 60UL * 1000UL) return;
+          if (libre_setup::nets().count == 0) return;
+          wifi_sta_list_t sta{};
+          if (esp_wifi_ap_get_sta_list(&sta) == ESP_OK && sta.num > 0) return;
+          // Keep the Bluetooth readings so far
+          auto now = id(sntp_time).now();
+          if (rx::is_bt(id(data_source).state) && id(hist_dirty) && now.is_valid()) gstore::save(now.timestamp);
+          ESP_LOGW("wifi", "No Wi-Fi for 20 min: restarting (settings page option)");
+          esphome::global_preferences->sync();
+          App.safe_reboot();
+
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    name: "Boot button"
+    internal: true
+    pin:
+      number: GPIO9
+      inverted: true
+      ignore_strapping_warning: true
+      mode:
+        input: true
+        pullup: true
+    # Hold 5 s: factory reset
+    on_press:
+      - delay: 5s
+      - if:
+          condition:
+            binary_sensor.is_on: boot_button
+          then:
+            - button.press: reset_all
+    # Short press: screen back on if it was off, otherwise show the settings QR for 30 s
+    on_click:
+      min_length: 50ms
+      max_length: 1s
+      then:
+        - lambda: |-
+            if (!id(screen_on)) id(screen_on) = true;
+            else id(info_until) = millis() + 30000;
+            id(settings_open) = false;
+            id(source_open) = false;
+            id(screen).update();
+        - script.execute: save_soon
+
+# ---- Touch panel: CST816D on its own I2C bus ----
+i2c:
+  - id: touch_bus
+    sda: GPIO4
+    scl: GPIO5
+    frequency: 400kHz
+    scan: false
+
+touchscreen:
+  - platform: cst816
+    id: touch
+    display: screen
+    i2c_id: touch_bus
+    interrupt_pin: GPIO0
+    reset_pin: GPIO1
+    transform:
+      swap_xy: ${touch_swap_xy}
+      mirror_x: ${touch_mirror_x}
+      mirror_y: ${touch_mirror_y}
+    on_touch:
+      - lambda: |-
+          // The panel reports where it was touched on the glass; turn that to match the picture
+          id(t_x0) = id(t_x) = id(turned) ? touch.y : touch.x;
+          id(t_y0) = id(t_y) = id(turned) ? 239 - touch.x : touch.y;
+          id(last_touch_ms) = millis();
+          // While the screen is off, a touch only turns it back on
+          id(t_wake) = !id(screen_on);
+          if (id(t_wake)) {
+            id(screen_on) = true;
+            id(screen).update();
+            id(save_soon).execute();
+          }
+    on_update:
+      - lambda: |-
+          for (const auto &tp : touches) {
+            if (tp.state > 2) continue;   // finger lifting: keep the last real position
+            id(t_x) = id(turned) ? tp.y : tp.x;
+            id(t_y) = id(turned) ? 239 - tp.x : tp.y;
+          }
+    on_release:
+      - lambda: |-
+          id(last_touch_ms) = millis();
+          if (id(t_wake)) { id(t_wake) = false; return; }
+          if (id(fw_phase) != 0 || id(restarting)) return;
+          const int x0 = id(t_x0), y0 = id(t_y0), dx = id(t_x) - x0, dy = id(t_y) - y0;
+          const bool tap = abs(dx) < 20 && abs(dy) < 20;
+          const bool vert = abs(dy) >= 35 && abs(dy) > abs(dx);
+          ESP_LOGD("touch", "%s from x=%d y=%d to x=%d y=%d",
+                   tap ? "Tap" : (vert ? (dy < 0 ? "Swipe up" : "Swipe down") : "Sideways"), x0, y0, id(t_x), id(t_y));
+
+          // Settings-page QR code showing: any touch closes it
+          if ((int32_t) (id(info_until) - millis()) > 0) {
+            id(info_until) = millis();
+            id(screen).update();
+            return;
+          }
+
+          // ---- Source list ----
+          if (id(settings_open) && id(source_open)) {
+            if ((tap && y0 < 46) || (!tap && dx >= 35 && !vert)) {   // "< Source", or swipe right: back
+              id(source_open) = false;
+            } else if (tap && y0 >= 46 && y0 < 218) {
+              static const char *const SRC[4] = {"auto", "ble", "ns", "llu"};
+              const std::string s = SRC[std::min(3, (y0 - 46) / 43)];
+              const bool ready = s == "ble" || ((s == "ns" || s == "auto") && !id(ns_url).state.empty()) ||
+                                 (s == "llu" && !id(llu_email).state.empty() && !id(llu_password).state.empty());
+              if (ready && s != id(data_source).state) {
+                id(pick_source).execute(s);
+                return;
+              }
+              if (ready) id(source_open) = false;
+            }
+            id(screen).update();
+            return;
+          }
+
+          // ---- Up / down between the screens ----
+          if (vert) {
+            // The setup screen stands in for both reading screens
+            const bool setup = id(wifi_comp).is_ap_active() && !id(wifi_comp).is_connected() &&
+                               !rx::is_bt(id(data_source).state) && !id(has_reading);
+            if (dy < 0) {
+              if (id(page_no) == 0 && !setup && !id(settings_open)) id(page_no) = 1;
+              else id(settings_open) = true;
+            } else {
+              if (id(settings_open)) {
+                id(settings_open) = false;
+                if (!setup) id(page_no) = 1;
+              } else {
+                id(page_no) = 0;
+              }
+            }
+            id(save_soon).execute();   // remember the screen across restarts
+            id(screen).update();
+            return;
+          }
+
+          // ---- Settings ----
+          if (id(settings_open) && tap) {
+            const int row = (y0 >= 42 && y0 < 218) ? std::min(3, std::max(0, y0 - 42) / 43) : -1;
+            if (row == 0) {
+              id(source_open) = true;
+            } else if (row == 1) {
+              id(graph_smooth) = !id(graph_smooth);
+              id(save_soon).execute();
+            } else if (row == 2) {
+              id(turned) = !id(turned);   // the 100 ms interval turns the picture
+              id(save_soon).execute();
+            } else if (row == 3) {
+              const int b = std::max(10, std::min(100, (id(bright_pct) + 5) / 10 * 10));
+              id(bright_pct) = std::max(10, std::min(100, b + (x0 < 120 ? -10 : 10)));
+              id(save_soon).execute();
+            }
+            id(screen).update();
+          }
+
+# 240x240 round. Graph screen: old round-display layout in the 4" dark theme (or its light theme):
+#   status ring coloured by range, time at the top, reading + trend arrow,
+#   5-min change and age, graph of the last 3/6/12/24 h (target band 4-10 mmol/L).
+# Colours: green 4-10, yellow 10-14, red below 4 or above 14. Everything goes grey
+# (and the age red) when the reading is 10+ min old.
+# The lambda runs 4 times per frame (buffer_size 25%), so it only draws - it must
+# never change any state.
+display:
+  - platform: mipi_spi
+    id: screen
+    # ESPHome's preset for this board: GC9A01A, CS GPIO10, DC GPIO2, colours inverted
+    model: ESP32-2424S012
+    # Faster than the 10 MHz used on the wired-up displays: here it's short board tracks
+    data_rate: 40MHz
+    buffer_size: 25%
+    update_interval: 2s
+    lambda: |-
+      // ---------- palette (the 4" dark theme, or its light theme from the settings page) ----------
+      auto B = [](int r, int g, int b) -> Color { return Color(r, g, b); };
+      // WHITE is the main text colour (dark grey in light mode)
+      const bool LT = id(light_mode);
+      const Color BG = LT ? B(196, 196, 205) : B(0, 0, 0);
+      const Color WHITE = LT ? B(24, 24, 28) : B(255, 255, 255);
+      const Color MUTED = LT ? B(96, 96, 104) : B(150, 150, 158);
+      const Color DIM = LT ? B(125, 125, 133) : B(95, 95, 102);
+      const Color PANEL = LT ? B(255, 255, 255) : B(28, 28, 32);
+      const Color BAND = LT ? B(222, 222, 230) : B(48, 48, 56);
+      const Color ACCENT = LT ? B(30, 110, 230) : B(110, 160, 255);
+      // QR codes stay full contrast so phones can still read them
+      const Color QR_LIGHT(255, 255, 255), QR_DARK(0, 0, 0);
+      // Text and graph dots: brighter on black, deeper on white so they stay readable
+      const Color D_OK = LT ? B(40, 155, 60) : B(80, 210, 90);
+      const Color D_HIGH = LT ? B(205, 150, 0) : B(240, 200, 40);
+      const Color D_URGENT = LT ? B(215, 40, 40) : B(235, 60, 60);
+      // Ring (the 4" reading-card colour bar)
+      const Color RING_OK = B(76, 175, 80), RING_HIGH = B(240, 195, 40), RING_URGENT = B(230, 65, 60),
+                  RING_STALE = B(125, 125, 132);
+      // 4.0 / 10.0 / 14.0 mmol/L = 72 / 180 / 252 mg/dL
+      auto zone = [](int mgdl) -> int { return (mgdl < 72 || mgdl > 252) ? 2 : (mgdl > 180 ? 1 : 0); };
+      const int CX = 120, CY = 120;
+      it.fill(BG);
+
+      auto rr = [&](int x, int y, int w, int h, int r, Color c) {
+        it.filled_rectangle(x + r, y, w - 2 * r, h, c);
+        it.filled_rectangle(x, y + r, r, h - 2 * r, c);
+        it.filled_rectangle(x + w - r, y + r, r, h - 2 * r, c);
+        it.filled_circle(x + r, y + r, r, c);
+        it.filled_circle(x + w - r - 1, y + r, r, c);
+        it.filled_circle(x + r, y + h - r - 1, r, c);
+        it.filled_circle(x + w - r - 1, y + h - r - 1, r, c);
+      };
+      auto thick = [&](float x0, float y0, float x1, float y1, float w, Color c) {
+        float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy);
+        if (l < 1) return;
+        float nx = -dy / l * w / 2, ny = dx / l * w / 2;
+        it.filled_triangle(lroundf(x0 + nx), lroundf(y0 + ny), lroundf(x1 + nx), lroundf(y1 + ny),
+                           lroundf(x1 - nx), lroundf(y1 - ny), c);
+        it.filled_triangle(lroundf(x0 + nx), lroundf(y0 + ny), lroundf(x1 - nx), lroundf(y1 - ny),
+                           lroundf(x0 - nx), lroundf(y0 - ny), c);
+        it.filled_circle(lroundf(x1), lroundf(y1), (int) (w / 2), c);
+        it.filled_circle(lroundf(x0), lroundf(y0), (int) (w / 2), c);
+      };
+      // Trend arrow: 1 down, 2 down-right, 3 flat, 4 up-right, 5 up
+      auto arrow = [&](float cx, float cy, float half, float head, float w, int t, Color c) {
+        if (t < 1 || t > 5) return;
+        const float a = (3 - t) * 0.7853982f;
+        const float dx = cosf(a), dy = sinf(a), px = -dy, py = dx;
+        const float tx = cx + dx * half, ty = cy + dy * half;
+        thick(cx - dx * half, cy - dy * half, tx, ty, w, c);
+        thick(tx, ty, tx - dx * head + px * head, ty - dy * head + py * head, w, c);
+        thick(tx, ty, tx - dx * head - px * head, ty - dy * head - py * head, w, c);
+      };
+      auto ring = [&](Color c) {
+        // Everything outside a 111-pixel circle, so it's solid and runs to the edge of the glass
+        for (int y = 0; y < 240; y++) {
+          const float dy = y - 119.5f, q = 111.0f * 111.0f - dy * dy;
+          const int hw = q > 0.0f ? (int) lroundf(sqrtf(q)) : 0;
+          it.horizontal_line(0, y, 120 - hw, c);
+          it.horizontal_line(120 + hw, y, 120 - hw, c);
+        }
+      };
+
+      const bool online = id(wifi_comp).is_connected();
+      auto now = id(sntp_time).now();
+      // Bluetooth (Zukka) mode
+      const std::string src = id(data_source).state;
+      const bool ble_src = rx::is_bt(src), is_auto = src == "auto";
+      // Which of the three screens: a column of dots on the right
+      auto dots = [&](int cx, int cur, Color on, Color off) {
+        for (int p = 0; p < 3; p++) it.filled_circle(cx, 107 + p * 13, p == cur ? 4 : 2, p == cur ? on : off);
+      };
+
+      // ---------- firmware update (shown even with the screen off) ----------
+      const int fw = id(fw_phase);
+      if (fw != 0) {
+        ring(BAND);
+        it.print(CX, 70, id(f_tiny), MUTED, TextAlign::CENTER, "Software update");
+        if (fw == 4) {
+          // Progress fills the ring clockwise from the top
+          const float p = std::max(0.0f, std::min(100.0f, id(fw_progress))) / 100.0f;
+          const int segs = (int) (p * 120);
+          for (int s = 0; s < segs; s++) {
+            const float a0 = -1.5707963f + s * 0.0523599f, a1 = a0 + 0.0523599f;
+            thick(CX + cosf(a0) * 115, CY + sinf(a0) * 115, CX + cosf(a1) * 115, CY + sinf(a1) * 115, 9, ACCENT);
+          }
+          it.printf(CX, 114, id(f_time), WHITE, TextAlign::CENTER, "%.0f%%", id(fw_progress));
+          it.printf(CX, 150, id(f_tiny), MUTED, TextAlign::CENTER, "Installing %s", id(fw_latest).c_str());
+          it.print(CX, 174, id(f_tiny), WHITE, TextAlign::CENTER, "Don't unplug");
+        } else if (fw == 3) {
+          it.printf(CX, 114, id(f_small), WHITE, TextAlign::CENTER, "Version %s", id(fw_latest).c_str());
+          it.print(CX, 146, id(f_tiny), MUTED, TextAlign::CENTER, "available");
+        } else if (fw == 6) {
+          it.print(CX, 114, id(f_small), D_URGENT, TextAlign::CENTER, "Update failed");
+          it.print(CX, 146, id(f_tiny), MUTED, TextAlign::CENTER, "Still on v${fw_version}");
+        } else {
+          it.print(CX, 120, id(f_small), MUTED, TextAlign::CENTER, "Checking...");
+        }
+        return;
+      }
+
+      if (id(restarting)) {
+        ring(DIM);
+        it.print(CX, CY, id(f_small), WHITE, TextAlign::CENTER, "Restarting...");
+        return;
+      }
+
+      // ---------- setup mode: hotspot up ----------
+      // (not in Bluetooth mode: readings still arrive if the Wi-Fi drops)
+      // Wi-Fi lost after being connected: the reading stays on screen for 20 min first
+      const bool wifi_hold = !online && id(has_reading) && id(wifi_lost_ms) != 0 &&
+                             millis() - id(wifi_lost_ms) < 20UL * 60UL * 1000UL;
+      if (id(wifi_comp).is_ap_active() && !online && !ble_src && !wifi_hold && !id(settings_open)) {
+        ring(DIM);
+        it.print(CX, 27, id(f_small), WHITE, TextAlign::CENTER, "Set up");
+        // Instructions QR (scan it before joining: the hotspot has no internet)
+        const int mods = id(help_qr).get_size();
+        const int scale = mods > 0 && mods <= 29 ? 3 : 2;
+        const int card = (mods + 4) * scale;  // 2-module white border each side
+        const int qx = CX - card / 2, qy = 44;
+        rr(qx, qy, card, card, 6, QR_LIGHT);
+        it.qr_code(qx + 2 * scale, qy + 2 * scale, id(help_qr), QR_DARK, scale);
+        const int y = qy + card;
+        it.print(CX, y + 15, id(f_tiny), MUTED, TextAlign::CENTER, "Scan for instructions");
+        it.print(CX, y + 38, id(f_tiny), WHITE, TextAlign::CENTER, "then join Wi-Fi:");
+        it.print(CX, y + 62, id(f_small), ACCENT, TextAlign::CENTER, "${setup_ssid}");
+        return;
+      }
+
+      // Screen off: black, whatever the theme
+      if (!id(screen_on)) {
+        it.fill(Color(0, 0, 0));
+        return;
+      }
+
+      // ---------- settings-page QR (short press on BOOT, 30 s) ----------
+      if ((int32_t) (id(info_until) - millis()) > 0) {
+        ring(DIM);
+        it.print(CX, 32, id(f_tiny), MUTED, TextAlign::CENTER, "Settings page");
+        const std::string ip = id(ip_addr).state;
+        if (online && !ip.empty() && ip != "0.0.0.0") {
+          const int mods = id(ip_qr).get_size();
+          const int scale = mods > 0 && mods <= 29 ? 3 : 2;
+          const int card = (mods + 4) * scale;
+          const int qx = CX - card / 2, qy = 48;
+          rr(qx, qy, card, card, 6, QR_LIGHT);
+          it.qr_code(qx + 2 * scale, qy + 2 * scale, id(ip_qr), QR_DARK, scale);
+          it.printf(CX, qy + card + 18, id(f_tiny), ACCENT, TextAlign::CENTER, "http://%s", ip.c_str());
+          it.print(CX, qy + card + 42, id(f_tiny), DIM, TextAlign::CENTER, "v${fw_version}");
+        } else {
+          it.print(CX, 120, id(f_small), MUTED, TextAlign::CENTER, "Not on Wi-Fi");
+          it.print(CX, 152, id(f_tiny), DIM, TextAlign::CENTER, "v${fw_version}");
+        }
+        return;
+      }
+
+      // ================= Screen 3: settings =================
+      if (id(settings_open)) {
+        const Color ROW = LT ? PANEL : BAND, ON_ICON(255, 255, 255);
+        const Color BLUE(30, 110, 230), GREEN(76, 175, 80);
+        auto src_name = [](const std::string &v) -> const char * {
+          return v == "auto" ? "Zukka + Nightscout" : (v == "ble" ? "Bluetooth (Zukka)" : (v == "ns" ? "Nightscout" : "LibreLinkUp"));
+        };
+        if (id(source_open)) {
+          // ---------- Source list: tap one to switch ----------
+          thick(83, 21, 77, 27, 3, ACCENT);
+          thick(77, 27, 83, 33, 3, ACCENT);
+          it.print(CX + 4, 27, id(f_lbl), WHITE, TextAlign::CENTER, "Source");
+          static const char *const SRC[4] = {"auto", "ble", "ns", "llu"};
+          for (int i = 0; i < 4; i++) {
+            const std::string v = SRC[i];
+            const bool sel = v == src;
+            const bool ready = v == "ble" || ((v == "ns" || v == "auto") && !id(ns_url).state.empty()) ||
+                               (v == "llu" && !id(llu_email).state.empty() && !id(llu_password).state.empty());
+            const int y = 48 + i * 43;
+            const int hw = (i == 0 || i == 3) ? 86 : 98;
+            rr(CX - hw, y, 2 * hw, 39, 18, sel ? BLUE : ROW);
+            it.print(CX, y + (ready ? 19 : 13), id(f_lbl), sel ? ON_ICON : (ready ? WHITE : MUTED), TextAlign::CENTER,
+                     src_name(v));
+            if (!ready) it.print(CX, y + 28, id(f_sub), MUTED, TextAlign::CENTER, "not set up");
+          }
+          return;
+        }
+        // ---------- four rows, each with a round icon ----------
+        it.print(CX, 24, id(f_small), WHITE, TextAlign::CENTER, "Settings");
+        for (int i = 0; i < 4; i++) {
+          const int hw = (i == 0 || i == 3) ? 88 : 96;
+          rr(CX - hw, 44 + i * 43, 2 * hw, 39, 18, ROW);
+        }
+        auto text2 = [&](int row, const char *l, const char *v) {
+          it.print(76, 55 + row * 43, id(f_lbl), WHITE, TextAlign::CENTER_LEFT, l);
+          it.print(76, 72 + row * 43, id(f_sub), MUTED, TextAlign::CENTER_LEFT, v);
+        };
+        // Source: Bluetooth sign or a cloud, as readings are coming in now
+        it.filled_circle(53, 63, 15, BLUE);
+        const bool by_bt = is_auto ? !id(bt_lost) : ble_src;
+        if (by_bt) {
+          thick(53, 54, 53, 72, 2, ON_ICON);
+          thick(53, 54, 57, 58, 2, ON_ICON);
+          thick(57, 58, 48, 67, 2, ON_ICON);
+          thick(53, 72, 57, 68, 2, ON_ICON);
+          thick(57, 68, 48, 59, 2, ON_ICON);
+        } else {
+          it.filled_circle(47, 66, 4, ON_ICON);
+          it.filled_circle(53, 62, 6, ON_ICON);
+          it.filled_circle(59, 66, 4, ON_ICON);
+          it.filled_rectangle(47, 65, 13, 6, ON_ICON);
+        }
+        text2(0, "Source", is_auto ? (id(bt_lost) ? "Auto: Nightscout" : "Auto: Bluetooth")
+                                   : (src == "ble" ? "Bluetooth" : src_name(src)));
+        thick(192, 58, 197, 63, 2.5f, MUTED);
+        thick(197, 63, 192, 68, 2.5f, MUTED);
+        // Graph: a small picture of the style in use
+        it.filled_circle(53, 106, 15, GREEN);
+        {
+          float qx = 0, qy = 0;
+          for (int q = 0; q <= 9; q++) {
+            const float px = 44 + q * 2, py = 106 - 5 * sinf(q * 0.698f);
+            if (id(graph_smooth) && q > 0) thick(qx, qy, px, py, 3, ON_ICON);
+            if (!id(graph_smooth) && q % 3 == 0) it.filled_circle(lroundf(px), lroundf(py), 2, ON_ICON);
+            qx = px;
+            qy = py;
+          }
+        }
+        text2(1, "Graph", id(graph_smooth) ? "Smooth line" : "Dots");
+        // Rotation: a clockwise arrow
+        it.filled_circle(53, 149, 15, Color(225, 115, 30));
+        {
+          float qx = 0, qy = 0;
+          for (int q = 0; q <= 9; q++) {
+            const float a = -2.2f + q * 0.5f, px = 53 - cosf(a) * 8, py = 149 + sinf(a) * 8;
+            if (q > 0) thick(qx, qy, px, py, 2, ON_ICON);
+            qx = px;
+            qy = py;
+          }
+          it.filled_triangle(65, 149, 56, 149, 61, 142, ON_ICON);
+        }
+        text2(2, "Rotation", id(turned) ? "Horizontal" : "Vertical");
+        // Brightness: small sun, ten steps, big sun
+        auto sun = [&](int cx, int cy, int r, int r1, int r2, Color c) {
+          for (int k = 0; k < 8; k++) {
+            const float a = k * 0.7853982f;
+            thick(cx + cosf(a) * r1, cy + sinf(a) * r1, cx + cosf(a) * r2, cy + sinf(a) * r2, 2, c);
+          }
+          it.filled_circle(cx, cy, r, c);
+        };
+        const int steps = std::max(1, std::min(10, (id(bright_pct) + 5) / 10));
+        sun(50, 194, 3, 5, 7, MUTED);
+        sun(188, 193, 5, 8, 11, WHITE);
+        it.printf(CX - 3, 184, id(f_sub), MUTED, TextAlign::CENTER, "Brightness %d%%", steps * 10);
+        for (int i = 0; i < 10; i++) it.filled_rectangle(64 + i * 11, 195, 9, 9, i < steps ? ACCENT : (LT ? BAND : DIM));
+        it.print(CX, 227, id(f_micro), MUTED, TextAlign::CENTER, "v${fw_version}");
+        dots(228, 2, WHITE, DIM);
+        return;
+      }
+
+      // ---------- no reading yet ----------
+      if (!id(has_reading)) {
+        ring(DIM);
+        dots(221, id(page_no) == 1 ? 1 : 0, WHITE, DIM);
+        it.print(CX, 64, id(f_tiny), MUTED, TextAlign::CENTER,
+                 is_auto ? "Zukka + Nightscout" : ble_src ? "Bluetooth" : (id(data_source).state == "ns" ? "Nightscout" : "LibreLinkUp"));
+        if (is_auto && id(auto_start).is_running()) {
+          it.print(CX, 112, id(f_small), WHITE, TextAlign::CENTER, "Getting");
+          it.print(CX, 140, id(f_small), WHITE, TextAlign::CENTER, "readings...");
+        } else if (ble_src) {
+          if (!id(ble_connected)) {
+            it.print(CX, 112, id(f_small), WHITE, TextAlign::CENTER, "Waiting for");
+            it.print(CX, 140, id(f_small), WHITE, TextAlign::CENTER, "the phone...");
+            it.print(CX, 172, id(f_tiny), ACCENT, TextAlign::CENTER, "Zukka: add M5Stack");
+          } else {
+            it.print(CX, 108, id(f_tiny), WHITE, TextAlign::CENTER, id(ble_authed) ? "Phone connected" : "Pairing...");
+            it.print(CX, 132, id(f_tiny), MUTED, TextAlign::CENTER, "Waiting for a reading");
+          }
+        } else if (!online) {
+          it.print(CX, 112, id(f_small), WHITE, TextAlign::CENTER, "Connecting");
+          it.print(CX, 140, id(f_small), WHITE, TextAlign::CENTER, "to Wi-Fi...");
+        } else {
+          it.print(CX, 108, id(f_tiny), WHITE, TextAlign::CENTER, id(status_msg).c_str());
+          it.print(CX, 132, id(f_tiny), MUTED, TextAlign::CENTER, id(status_hint).c_str());
+          const std::string ip = id(ip_addr).state;
+          if (!ip.empty() && ip != "0.0.0.0")
+            it.printf(CX, 172, id(f_tiny), ACCENT, TextAlign::CENTER, "http://%s", ip.c_str());
+        }
+        return;
+      }
+
+      // ---------- reading state ----------
+      int age_min = -1;
+      if (now.is_valid() && id(reading_epoch) > 0) {
+        age_min = (int) ((now.timestamp - id(reading_epoch)) / 60);
+        if (age_min < 0) age_min = 0;
+      }
+      const bool stale = (age_min < 0) || (age_min >= 10);
+      const int mgv = id(glucose_mgdl);
+      const int z = mgv > 0 ? zone(mgv) : 0;
+      const bool mg = id(glucose_units) == 1;
+      const Color main_c = stale ? MUTED : (z == 2 ? D_URGENT : (z == 1 ? D_HIGH : D_OK));
+      const Color ring_c = stale ? RING_STALE : (z == 2 ? RING_URGENT : (z == 1 ? RING_HIGH : RING_OK));
+
+      // ---------- 5-min change and age, as text ----------
+      char dlt[12] = "";
+      float dmg;
+      bool big = false;
+      if (ghist::delta5(id(reading_epoch), mgv, dmg)) {
+        big = fabsf(dmg) >= 9.0f;  // 0.5 mmol/L
+        if (mg) snprintf(dlt, sizeof(dlt), "%+d", (int) lroundf(dmg));
+        else {
+          float d = roundf(dmg / 18.0f * 10.0f) / 10.0f;
+          if (d == 0.0f) d = 0.0f;  // no "-0.0"
+          snprintf(dlt, sizeof(dlt), "%+.1f", d);
+        }
+      }
+      char age[16];
+      if (ble_src && !is_auto && !id(ble_connected) && millis() - id(ble_lost_ms) > 120000) snprintf(age, sizeof(age), "No phone");
+      else if (!ble_src && !online && millis() > 60000) snprintf(age, sizeof(age), "No Wi-Fi");
+      else if (age_min < 0) snprintf(age, sizeof(age), "-- min");
+      else if (age_min < 60) snprintf(age, sizeof(age), "%d min", age_min);
+      else snprintf(age, sizeof(age), "%d hr", age_min / 60);
+      const Color age_c = stale ? D_URGENT : MUTED;
+      char val[12];
+      if (mg) snprintf(val, sizeof(val), "%d", mgv);
+      else snprintf(val, sizeof(val), "%.1f", id(glucose_value));
+      const int t = id(trend_arrow);
+
+      // ================= Screen 2: the number, on its range colour =================
+      // (same colours as the 4" display's reading card: bright edge, darker tint behind)
+      if (id(page_no) == 1) {
+        const Color tint = LT ? (stale ? Color(226, 226, 232)
+                                       : (z == 2 ? Color(250, 218, 216) : (z == 1 ? Color(252, 239, 196) : Color(214, 238, 216))))
+                              : (stale ? Color(58, 58, 64)
+                                       : (z == 2 ? Color(110, 35, 35) : (z == 1 ? Color(105, 85, 25) : Color(46, 95, 52))));
+        it.fill(tint);
+        ring(ring_c);
+        if (now.is_valid()) it.strftime(CX, 38, id(f_time), WHITE, TextAlign::CENTER, "%H:%M", now);
+        it.print(CX - 5, 101, id(f_huge), WHITE, TextAlign::CENTER, val);
+        // Arrow and 5-min change side by side, centred (red bubble for a change of 0.5 mmol/L or more)
+        int bx1, by1, tw = 0, bh;
+        if (dlt[0]) it.get_text_bounds(0, 0, dlt, id(f_delta_b), TextAlign::TOP_LEFT, &bx1, &by1, &tw, &bh);
+        const int aw = (t >= 1 && t <= 5) ? 40 : 0, bw = dlt[0] ? tw + 22 : 0;
+        const int x0 = CX - (aw + bw + (aw && bw ? 14 : 0)) / 2;
+        if (aw) arrow(x0 + aw / 2, 171, 17, 12, 6, t, WHITE);
+        if (bw) {
+          const bool hot = big && !stale;
+          const int px = CX + (aw + bw + (aw && bw ? 14 : 0)) / 2 - bw;
+          rr(px, 155, bw, 32, 14, hot ? Color(200, 45, 45) : (LT ? Color(255, 255, 255) : Color(18, 18, 22)));
+          it.print(px + bw / 2, 171, id(f_delta_b), hot ? Color(255, 255, 255) : WHITE, TextAlign::CENTER, dlt);
+        }
+        it.print(CX, 207, id(f_tiny), WHITE, TextAlign::CENTER,
+                 age_min == 0 && age[0] == '0' ? "just now" : (age_min > 0 && age[0] >= '0' && age[0] <= '9' ? (std::string(age) + " ago").c_str() : age));
+        dots(223, 1, WHITE, LT ? MUTED : Color(150, 150, 158));
+        return;
+      }
+
+      // ---------- graph: last 3/6/12/24 h (drawn first so the ring sits on top) ----------
+      rr(46, 142, 148, 70, 14, PANEL);
+      if (now.is_valid()) {
+        const int gx0 = 56, gx1 = 184, gy0 = 150, gy1 = 204;
+        const float k = mg ? 1.0f : 1.0f / 18.0f;
+        const float band_lo = mg ? 72.0f : 4.0f, band_hi = mg ? 180.0f : 10.0f;
+        const int hours = std::max(3, std::min(24, id(graph_hours)));
+        const int64_t win = (int64_t) hours * 3600;
+        const int64_t t_now = now.timestamp, win_start = t_now - win;
+        const auto &hist = ghist::pts();
+        // Fixed 2-18 mmol/L (36-324 mg/dL) like the old round display; grows if higher
+        float vmin = mg ? 36.0f : 2.0f, vmax = mg ? 324.0f : 18.0f;
+        for (const auto &p : hist) {
+          if ((int64_t) p.t < win_start || (int64_t) p.t > t_now + 60) continue;
+          if (p.mg * k > vmax) vmax = p.mg * k;
+        }
+        auto vy = [&](float v) -> int {
+          float c = v < vmin ? vmin : (v > vmax ? vmax : v);
+          return gy1 - (int) ((c - vmin) / (vmax - vmin) * (gy1 - gy0));
+        };
+        auto tx = [&](int64_t tt) -> int {
+          return gx0 + (int) ((float) (tt - win_start) / (float) win * (gx1 - gx0));
+        };
+        // Target band 4-10
+        it.filled_rectangle(gx0, vy(band_hi), gx1 - gx0 + 1, vy(band_lo) - vy(band_hi), BAND);
+        // Dotted line on local clock hours: every hour up to 6 h, every 3 h at 12 h, every 6 h at 24 h
+        const int64_t step = hours <= 6 ? 3600 : (hours <= 12 ? 3 * 3600 : 6 * 3600);
+        int64_t off = ((int64_t) now.hour * 3600 + now.minute * 60 + now.second) - (t_now % 86400);
+        off = ((off % 86400) + 86400) % 86400;
+        if (off > 43200) off -= 86400;
+        for (int64_t m = ((win_start + off) / step + 1) * step - off; m < t_now; m += step) {
+          const int x = tx(m);
+          for (int y = gy0; y <= gy1; y += 4) it.draw_pixel_at(x, y, DIM);
+        }
+        // Readings as one smooth line, or as dots (smaller on the longer graphs), coloured by
+        // range; the newest one ringed either way
+        const int dr = hours <= 6 ? 2 : 1;
+        int lx = -1, ly = -1;
+        Color lc = WHITE;
+        const bool smooth = id(graph_smooth);
+        if (smooth) {
+          const auto &cv = curve::get(win_start, win);
+          const float HW = hours <= 6 ? 1.5f : 1.2f;   // half the line's width
+          const int by0 = vy(band_hi), by1 = vy(band_lo);
+          auto vyf = [&](float mgdl) -> float {
+            const float v = mgdl * k, c = v < vmin ? vmin : (v > vmax ? vmax : v);
+            return gy1 - (c - vmin) / (vmax - vmin) * (gy1 - gy0);
+          };
+          auto seg_d = [](float px, float py, float ax, float ay, float bx, float by) -> float {
+            const float dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+            float q = l2 > 0.0f ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0.0f;
+            q = q < 0.0f ? 0.0f : (q > 1.0f ? 1.0f : q);
+            const float ex = px - (ax + q * dx), ey = py - (ay + q * dy);
+            return sqrtf(ex * ex + ey * ey);
+          };
+          float Y[curve::COLS];
+          for (int c = 0; c < curve::COLS; c++) Y[c] = cv.v[c] < 0 ? -1.0f : vyf(cv.v[c]);
+          for (int c = 0; c < curve::COLS; c++) {
+            if (Y[c] < 0) continue;
+            float lo = Y[c], hi = Y[c];
+            for (int a = std::max(0, c - 2); a <= std::min(curve::COLS - 1, c + 2); a++) {
+              if (Y[a] < 0) continue;
+              lo = std::min(lo, Y[a]);
+              hi = std::max(hi, Y[a]);
+            }
+            const int x = gx0 + c, zc = zone((int) lroundf(cv.v[c]));
+            const Color f = stale ? MUTED : (zc == 0 ? D_OK : (zc == 1 ? D_HIGH : D_URGENT));
+            for (int y = (int) floorf(lo - HW - 1.0f); y <= (int) ceilf(hi + HW + 1.0f); y++) {
+              float d = fabsf(y + 0.5f - Y[c]);
+              for (int a = std::max(0, c - 2); a < std::min(curve::COLS - 1, c + 2); a++)
+                if (Y[a] >= 0 && Y[a + 1] >= 0)
+                  d = std::min(d, seg_d(x + 0.5f, y + 0.5f, gx0 + a + 0.5f, Y[a], gx0 + a + 1.5f, Y[a + 1]));
+              const float cov = std::min(1.0f, HW + 0.5f - d);
+              if (cov <= 0.0f) continue;
+              // Edges blended into the panel or the target band
+              const Color b = (y >= by0 && y < by1) ? BAND : PANEL;
+              it.draw_pixel_at(x, y, Color((uint8_t) lroundf(f.r * cov + b.r * (1.0f - cov)),
+                                           (uint8_t) lroundf(f.g * cov + b.g * (1.0f - cov)),
+                                           (uint8_t) lroundf(f.b * cov + b.b * (1.0f - cov))));
+            }
+          }
+          // A reading with no neighbour close enough to join: a small dot, so it isn't lost
+          for (int i : cv.alone) {
+            const int za = zone(hist[i].mg);
+            it.filled_circle(tx(hist[i].t), vy(hist[i].mg * k), 2,
+                             stale ? MUTED : (za == 0 ? D_OK : (za == 1 ? D_HIGH : D_URGENT)));
+          }
+        }
+        for (const auto &p : hist) {
+          if ((int64_t) p.t < win_start || (int64_t) p.t > t_now + 60) continue;
+          lx = tx(p.t);
+          ly = vy(p.mg * k);
+          const int pz = zone(p.mg);
+          lc = stale ? MUTED : (pz == 0 ? D_OK : (pz == 1 ? D_HIGH : D_URGENT));
+          if (!smooth) it.filled_circle(lx, ly, dr, lc);
+        }
+        if (lx >= 0) {
+          it.filled_circle(lx, ly, 5, WHITE);
+          it.filled_circle(lx, ly, 3, lc);
+        }
+      }
+
+      // ---------- status ring ----------
+      ring(ring_c);
+
+      // ---------- time, with a red Wi-Fi symbol beside it while Wi-Fi is lost ----------
+      {
+        const bool wifi_off = !online && (id(wifi_lost_ms) != 0 || millis() > 60000);
+        const int ICON_W = 24, ICON_GAP = 6;
+        char tbuf[8] = "";
+        int tw = 0;
+        if (now.is_valid()) {
+          now.strftime(tbuf, sizeof(tbuf), "%H:%M");
+          int x1, y1, h1;
+          it.get_text_bounds(0, 0, tbuf, id(f_time), TextAlign::BASELINE_LEFT, &x1, &y1, &tw, &h1);
+        }
+        const int grp = tw + (wifi_off ? (tw ? ICON_GAP : 0) + ICON_W : 0);
+        const int tgx = CX - grp / 2;
+        if (tw) it.print(tgx, 44, id(f_time), WHITE, TextAlign::BASELINE_LEFT, tbuf);
+        if (wifi_off) {
+          // Dot + 3 arcs (24 x 19), bottom centre on the time's baseline, edges smoothed into BG
+          const Color c = D_URGENT;
+          const int icx = tgx + grp - ICON_W / 2, iby = 44;
+          const float fx = icx, fy = iby - 1.0f;
+          const float arcs[3][2] = {{5.0f, 7.5f}, {9.8f, 12.3f}, {14.6f, 17.1f}};
+          auto cl = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+          for (int y = iby - 19; y <= iby; y++) {
+            for (int x = icx - 12; x <= icx + 12; x++) {
+              const float dx = x + 0.5f - fx, dy = fy - (y + 0.5f);
+              const float d = sqrtf(dx * dx + dy * dy);
+              float cov = cl(2.4f + 0.5f - d);
+              const float wedge = cl((dy - fabsf(dx)) * 0.7071f + 0.5f);
+              for (const auto &a : arcs) cov = std::max(cov, cl(std::min(d - a[0], a[1] - d) + 0.5f) * wedge);
+              if (cov <= 0.0f) continue;
+              it.draw_pixel_at(x, y, Color((uint8_t) lroundf(c.r * cov + BG.r * (1 - cov)),
+                                           (uint8_t) lroundf(c.g * cov + BG.g * (1 - cov)),
+                                           (uint8_t) lroundf(c.b * cov + BG.b * (1 - cov))));
+            }
+          }
+        }
+      }
+
+      // ---------- value + arrow, centred as one group ----------
+      int bx1, by1, bw, bh;
+      it.get_text_bounds(0, 0, val, id(f_value), TextAlign::BASELINE_LEFT, &bx1, &by1, &bw, &bh);
+      const int arrow_w = (t >= 1 && t <= 5) ? 32 : 0;
+      const int gap = arrow_w ? 8 : 0;
+      const int sx = CX - (bw + gap + arrow_w) / 2;
+      const int base = 104;
+      it.print(sx, base, id(f_value), main_c, TextAlign::BASELINE_LEFT, val);
+      if (arrow_w) arrow(sx + bw + gap + arrow_w / 2, base - 22, 13, 9, 4, t, main_c);
+
+      // ---------- 5-min change (left) and age (right) ----------
+      if (dlt[0]) {
+        it.print(113, 134, id(f_small), stale ? MUTED : (big ? D_URGENT : WHITE), TextAlign::BASELINE_RIGHT, dlt);
+        it.print(127, 134, id(f_small), age_c, TextAlign::BASELINE_LEFT, age);
+      } else {
+        it.print(CX, 134, id(f_small), age_c, TextAlign::BASELINE_CENTER, age);
+      }
+
+
+      dots(221, 0, WHITE, DIM);
+
+      // ---------- last part of the IP address, very small at the bottom ----------
+      {
+        const std::string ip = id(ip_addr).state;
+        const size_t dot = ip.rfind('.');
+        if (online && dot != std::string::npos && ip != "0.0.0.0")
+          it.print(CX, 225, id(f_micro), DIM, TextAlign::BASELINE_CENTER, ip.c_str() + dot + 1);
+      }
