@@ -1,13 +1,13 @@
 {
   "name": "Glucose Display",
-  "version": "2.3.5",
+  "version": "2.3.6",
   "builds": [
     {
       "chipFamily": "ESP32-S3",
       "ota": {
         "path": "firmware.ota.bin",
-        "md5": "a077e6da6d413f3c4917874ffc93b3bb",
-        "summary": "Glucose Display 2.3.5"
+        "md5": "9605452b30a21824ff75f5d76e73b195",
+        "summary": "Glucose Display 2.3.6"
       }
     }
   ]
